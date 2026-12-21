@@ -48,6 +48,7 @@ class SonyTransport(private val context: Context? = null) {
     private var running = false
     private var lastHost = ""
     private var lastPort = 15740
+    private var pendingFirstFrame: ByteArray? = null
 
     private fun log(msg: String) {
         onLog?.invoke(msg)
@@ -74,6 +75,7 @@ class SonyTransport(private val context: Context? = null) {
         lastHost = host
         lastPort = port
         running = false
+        pendingFirstFrame = null
         closeSockets()
 
         log("=== 开始连接 $host:$port ===")
@@ -110,34 +112,22 @@ class SonyTransport(private val context: Context? = null) {
         val prop = sendCommand(0x9209, intArrayOf(), 2)
         log("GetAllDevicePropData code=0x${prop.code.toString(16)}, size=${prop.data?.size ?: 0}")
 
-        // 读取实时取景状态属性 0xD221（正确用 0x1015）
-        val lvStatus = sendCommand(0x1015, intArrayOf(0xD221), 2)
-        log("读 0xD221 code=0x${lvStatus.code.toString(16)}, size=${lvStatus.data?.size ?: 0}")
-        if (lvStatus.code == 0x2001 && lvStatus.data != null && lvStatus.data.isNotEmpty()) {
-            log("  0xD221 原始头=${hexHead(lvStatus.data, 8)}")
-        }
-
-        // 尝试启动/唤醒实时取景（不同固件参数可能不同，失败不致命）
-        val ctrl = sendCommand(0x9205, intArrayOf(0x00000008), 0)
-        log("SetControl(0x9205,[0x08]) code=0x${ctrl.code.toString(16)}")
-
         log("试取首帧 GetObject(0xFFFFC002)...")
         val testFrame = sendCommand(0x1009, intArrayOf(0xFFFFC002.toInt()), 2)
-        log("  首帧 code=0x${testFrame.code.toString(16)}, size=${testFrame.data?.size ?: 0}")
+        val firstJpeg = if (testFrame.code == 0x2001 && testFrame.data != null) {
+            extractJpeg(testFrame.data)
+        } else null
+
+        if (firstJpeg != null) {
+            pendingFirstFrame = firstJpeg
+            log("  首帧 code=0x${testFrame.code.toString(16)}, 数据=${testFrame.data!!.size}, JPEG=${firstJpeg.size}")
+        } else {
+            log("  首帧 code=0x${testFrame.code.toString(16)}, 数据=${testFrame.data?.size ?: 0}")
+        }
 
         running = true
         log("=== 连接完成，开始实时取景 ===")
         return@withContext true
-    }
-
-    private fun hexHead(data: ByteArray, n: Int): String {
-        val count = minOf(data.size, n)
-        val sb = StringBuilder()
-        for (i in 0 until count) {
-            sb.append(String.format("%02X", data[i].toInt() and 0xFF))
-            if (i < count - 1) sb.append(' ')
-        }
-        return sb.toString()
     }
 
     private suspend fun openInitSocket(): Boolean = withContext(Dispatchers.IO) {
@@ -234,7 +224,7 @@ class SonyTransport(private val context: Context? = null) {
                 s.getOutputStream().write(b.array())
                 s.getOutputStream().flush()
 
-                if (dataOut != null && dataOut.isNotEmpty()) {
+                if (dataOut != null) {
                     val out = ByteArrayOutputStream()
                     val startLen = 4 + 4 + 4 + 8
                     val sb = ByteBuffer.allocate(startLen).order(ByteOrder.LITTLE_ENDIAN)
@@ -296,6 +286,9 @@ class SonyTransport(private val context: Context? = null) {
                                 finalResp = PtpResp(code, pList.toIntArray(), data)
                             }
                         }
+                        else -> {
+                            // 忽略其他类型，继续读直到 Command Response(7)
+                        }
                     }
                 }
 
@@ -307,41 +300,48 @@ class SonyTransport(private val context: Context? = null) {
     }
 
     fun liveViewFrames(): Flow<ByteArray> = flow {
-        var failCount = 0
-        var loggedWaiting = false
+        val first = pendingFirstFrame
+        if (first != null) {
+            pendingFirstFrame = null
+            emit(first)
+        }
+
+        var busyCount = 0
+        var loggedBusy = false
 
         while (running) {
             val frameResp = sendCommand(0x1009, intArrayOf(0xFFFFC002.toInt()), 2)
+
             if (frameResp.code == 0x2001 && frameResp.data != null) {
                 val jpeg = extractJpeg(frameResp.data)
                 if (jpeg != null) {
-                    failCount = 0
-                    loggedWaiting = false
+                    busyCount = 0
+                    loggedBusy = false
                     emit(jpeg)
-                    delay(80)
+                    delay(120)
                     continue
-                } else {
-                    failCount++
-                }
-            } else if (frameResp.code == 0x200f) {
-                failCount++
-                if (!loggedWaiting) {
-                    log("取景等待新帧(0x200f)，自动重试中...")
-                    loggedWaiting = true
-                }
-            } else {
-                failCount++
-                if (!loggedWaiting) {
-                    log("取帧异常 code=0x${frameResp.code.toString(16)}，自动重试中...")
-                    loggedWaiting = true
                 }
             }
 
-            if (failCount % 10 == 0) {
-                // 轻量刷新属性，保持会话活跃
-                sendCommand(0x9209, intArrayOf(), 2)
+            if (frameResp.code == 0x200f) {
+                busyCount++
+                if (!loggedBusy) {
+                    log("取景等待新帧(0x200f)，后台自动重试...")
+                    loggedBusy = true
+                }
+            } else {
+                busyCount++
+                if (!loggedBusy) {
+                    log("取帧状态 code=0x${frameResp.code.toString(16)}，后台重试...")
+                    loggedBusy = true
+                }
             }
-            delay(300)
+
+            if (busyCount >= 30) {
+                busyCount = 0
+                sendCommand(0x9209, intArrayOf(), 2) // 保活，不会影响画面
+            }
+            delay(200)
         }
     }.flowOn(Dispatchers.IO)
 
@@ -354,6 +354,11 @@ class SonyTransport(private val context: Context? = null) {
 
             val release = sendCommand(0x9207, intArrayOf(0xD2C2, 1), 0)
             log("  快门释放 code=0x${release.code.toString(16)}")
+
+            if (press.code != 0x2001 && release.code != 0x2001) {
+                val cap = sendCommand(0x100E, intArrayOf(0, 0), 0)
+                log("  InitiateCapture(0x100E) code=0x${cap.code.toString(16)}")
+            }
 
             delay(2000)
 
@@ -417,6 +422,7 @@ class SonyTransport(private val context: Context? = null) {
 
     suspend fun disconnect() = withContext(Dispatchers.IO) {
         running = false
+        pendingFirstFrame = null
         try { sendCommand(0x1003, intArrayOf(), 0) } catch (_: Throwable) {}
         closeSockets()
     }
