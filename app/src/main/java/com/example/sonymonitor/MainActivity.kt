@@ -11,6 +11,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
@@ -43,13 +44,16 @@ class MainActivity : Activity() {
         }
         imageView = null
 
+        val root = ScrollView(this)
         val ll = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 48, 48, 48)
         }
+        root.addView(ll)
+
         ll.addView(TextView(this).apply {
-            text = "连接索尼相机"
-            textSize = 24f
+            text = "连接索尼 A7CR（PC Remote）"
+            textSize = 22f
         })
 
         val etIp = EditText(this).apply {
@@ -59,13 +63,14 @@ class MainActivity : Activity() {
         ll.addView(etIp)
 
         val etPort = EditText(this).apply {
-            hint = "端口（默认 10000）"
-            setText("10000")
+            hint = "端口"
+            setText("15740")
         }
         ll.addView(etPort)
 
         val status = TextView(this).apply {
             text = "未连接"
+            textSize = 14f
             setPadding(0, 24, 0, 24)
         }
         ll.addView(status)
@@ -74,23 +79,26 @@ class MainActivity : Activity() {
             text = "连接"
             setOnClickListener {
                 val host = etIp.text.toString().trim()
-                val port = etPort.text.toString().trim().toIntOrNull() ?: 10000
+                val port = etPort.text.toString().trim().toIntOrNull() ?: 15740
                 connect(host, port, status)
             }
         })
 
-        setContentView(ll)
+        setContentView(root)
     }
 
     private fun connect(host: String, port: Int, status: TextView) {
         job?.cancel()
         job = scope.launch {
             try {
-                status.text = "连接中..."
+                status.text = "正在连接..."
                 val t = SonyTransport()
                 transport = t
+                t.onLog = { msg ->
+                    runOnUiThread { status.text = "${status.text}\n$msg" }
+                }
                 withContext(Dispatchers.IO) { t.connect(host, port) }
-                showMonitorScreen()
+                showMonitorScreen(status.text.toString())
                 t.liveViewFrames().collect { frame ->
                     val bmp = withContext(Dispatchers.Default) {
                         BitmapFactory.decodeByteArray(frame, 0, frame.size)
@@ -98,20 +106,14 @@ class MainActivity : Activity() {
                     if (bmp != null) imageView?.setImageBitmap(bmp)
                 }
             } catch (e: Exception) {
-                if (imageView == null) {
-                    status.text = "失败: ${e.message}"
-                } else {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "取流中断: ${e.message}",
-                        Toast.LENGTH_LONG
-                    ).show()
+                runOnUiThread {
+                    status.text = "${status.text}\n失败: ${e.message}"
                 }
             }
         }
     }
 
-    private fun showMonitorScreen() {
+    private fun showMonitorScreen(initialLog: String) {
         val fl = FrameLayout(this)
         val iv = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -134,6 +136,7 @@ class MainActivity : Activity() {
         })
         imageView = iv
         setContentView(fl)
+        Toast.makeText(this, "连接成功，等待画面", Toast.LENGTH_SHORT).show()
     }
 
     override fun onDestroy() {
