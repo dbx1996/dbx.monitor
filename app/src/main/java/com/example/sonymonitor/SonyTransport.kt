@@ -1,11 +1,15 @@
 package com.example.sonymonitor
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -15,9 +19,11 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.SecureRandom
+import java.util.Collections
 
 private fun readExact(input: InputStream, buf: ByteArray) {
     var off = 0
@@ -25,6 +31,59 @@ private fun readExact(input: InputStream, buf: ByteArray) {
         val n = input.read(buf, off, buf.size - off)
         if (n < 0) throw EOFException("EOF")
         off += n
+    }
+}
+
+private fun parseHandles(data: ByteArray?): List<Int> {
+    if (data == null || data.size < 4) return emptyList()
+    val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+    val list = ArrayList<Int>()
+    while (buf.remaining() >= 4) list.add(buf.getInt())
+    return list
+}
+
+private fun extractJpeg(data: ByteArray): ByteArray? {
+    var start = -1
+    for (i in 0 until data.size - 1) {
+        if (data[i] == 0xFF.toByte() && data[i + 1] == 0xD8.toByte()) {
+            start = i
+            break
+        }
+    }
+    if (start < 0) return null
+
+    var end = -1
+    for (i in data.size - 2 downTo start + 2) {
+        if (data[i] == 0xFF.toByte() && data[i + 1] == 0xD9.toByte()) {
+            end = i + 2
+            break
+        }
+    }
+    if (end <= start) return null
+    return data.copyOfRange(start, end)
+}
+
+// true = JPG；false = 明确不是 JPG（如 RAW）；null = 未知，可下载后看文件头再判断
+private fun isJpegObjectInfo(data: ByteArray?): Boolean? {
+    if (data == null || data.size < 6) return null
+    val format = (data[4].toInt() and 0xFF) or ((data[5].toInt() and 0xFF) shl 8)
+    if (format == 0x3801) return true
+
+    if (data.size > 53) {
+        val len = data[52].toInt() and 0xFF
+        val byteLen = len * 2
+        if (byteLen > 0 && 53 + byteLen <= data.size) {
+            val name = String(data, 53, byteLen, Charsets.UTF_16LE).uppercase()
+            if (name.endsWith(".JPG") || name.endsWith(".JPEG")) return true
+            if (name.endsWith(".ARW") || name.endsWith(".RAW") ||
+                name.endsWith(".DNG") || name.endsWith(".TIFF")
+            ) return false
+        }
+    }
+
+    return when (format) {
+        0x3800, 0x3001, 0xB101, 0xB102 -> false
+        else -> null
     }
 }
 
@@ -37,18 +96,31 @@ data class PtpResp(
 class SonyTransport(private val context: Context? = null) {
 
     var onLog: ((String) -> Unit)? = null
+    var onPhotoDownloaded: ((ByteArray) -> Unit)? = null
+    var onStorageUnavailable: (() -> Unit)? = null
 
     private var cmdSocket: Socket? = null
     private var evtSocket: Socket? = null
     private var connectionNumber = 0
     private var transactionId = 0
     private val ioMutex = Mutex()
+    private val photoLock = Mutex()
 
     @Volatile
     private var running = false
+
     private var lastHost = ""
     private var lastPort = 15740
     private var pendingFirstFrame: ByteArray? = null
+
+    private var autoScope: CoroutineScope? = null
+    private val seenHandles = Collections.synchronizedSet(HashSet<Int>())
+
+    @Volatile
+    private var baselineHandle = -1
+
+    @Volatile
+    private var storeUnavailableNotified = false
 
     private fun log(msg: String) {
         onLog?.invoke(msg)
@@ -59,6 +131,13 @@ class SonyTransport(private val context: Context? = null) {
         try { evtSocket?.close() } catch (_: Throwable) {}
         cmdSocket = null
         evtSocket = null
+    }
+
+    fun closeNow() {
+        running = false
+        try { autoScope?.cancel() } catch (_: Throwable) {}
+        autoScope = null
+        closeSockets()
     }
 
     private fun readFrame(input: InputStream): ByteArray {
@@ -76,6 +155,11 @@ class SonyTransport(private val context: Context? = null) {
         lastPort = port
         running = false
         pendingFirstFrame = null
+        baselineHandle = -1
+        storeUnavailableNotified = false
+        seenHandles.clear()
+        try { autoScope?.cancel() } catch (_: Throwable) {}
+        autoScope = null
         closeSockets()
 
         log("=== 开始连接 $host:$port ===")
@@ -87,6 +171,7 @@ class SonyTransport(private val context: Context? = null) {
 
         openEventChannel()
 
+        // 以下初始化顺序保持不变，这是已经验证能连上 A7CR 的流程
         val open = sendCommand(0x1002, intArrayOf(1), 0)
         log("OpenSession code=0x${open.code.toString(16)}")
         if (open.code != 0x2001) {
@@ -126,6 +211,7 @@ class SonyTransport(private val context: Context? = null) {
         }
 
         running = true
+        startBackgroundJobs()
         log("=== 连接完成，开始实时取景 ===")
         return@withContext true
     }
@@ -206,13 +292,13 @@ class SonyTransport(private val context: Context? = null) {
         opcode: Int,
         params: IntArray,
         dataPhaseInfo: Int,
-        dataOut: ByteArray? = null
+        timeoutMs: Int = 4000
     ): PtpResp {
         return ioMutex.withLock {
             val s = cmdSocket ?: return@withLock PtpResp(-1, intArrayOf(), null)
             val tid = ++transactionId
             try {
-                s.soTimeout = 4000
+                s.soTimeout = timeoutMs
                 val len = 4 + 4 + 4 + 2 + 4 + params.size * 4
                 val b = ByteBuffer.allocate(len).order(ByteOrder.LITTLE_ENDIAN)
                 b.putInt(len)
@@ -224,37 +310,8 @@ class SonyTransport(private val context: Context? = null) {
                 s.getOutputStream().write(b.array())
                 s.getOutputStream().flush()
 
-                if (dataOut != null) {
-                    val out = ByteArrayOutputStream()
-                    val startLen = 4 + 4 + 4 + 8
-                    val sb = ByteBuffer.allocate(startLen).order(ByteOrder.LITTLE_ENDIAN)
-                    sb.putInt(startLen)
-                    sb.putInt(9)
-                    sb.putInt(tid)
-                    sb.putLong(dataOut.size.toLong())
-                    out.write(sb.array())
-
-                    val dataLen = 4 + 4 + 4 + dataOut.size
-                    val db = ByteBuffer.allocate(dataLen).order(ByteOrder.LITTLE_ENDIAN)
-                    db.putInt(dataLen)
-                    db.putInt(10)
-                    db.putInt(tid)
-                    db.put(dataOut)
-                    out.write(db.array())
-
-                    val endLen = 4 + 4 + 4
-                    val eb = ByteBuffer.allocate(endLen).order(ByteOrder.LITTLE_ENDIAN)
-                    eb.putInt(endLen)
-                    eb.putInt(12)
-                    eb.putInt(tid)
-                    out.write(eb.array())
-
-                    s.getOutputStream().write(out.toByteArray())
-                    s.getOutputStream().flush()
-                }
-
                 val input = s.getInputStream()
-                var data: ByteArray? = null
+                val dataStream = ByteArrayOutputStream()
                 var finalResp: PtpResp? = null
 
                 while (finalResp == null) {
@@ -271,28 +328,27 @@ class SonyTransport(private val context: Context? = null) {
                         10, 11, 12 -> {
                             val offset = if (body.size >= 8) 8 else body.size
                             if (body.size > offset) {
-                                val chunk = body.copyOfRange(offset, body.size)
-                                data = if (data == null) chunk else data + chunk
+                                dataStream.write(body, offset, body.size - offset)
                             }
                         }
                         7 -> {
                             if (bb.remaining() < 6) {
-                                finalResp = PtpResp(-1, intArrayOf(), data)
+                                finalResp = PtpResp(-1, intArrayOf(), null)
                             } else {
                                 val code = bb.getShort().toInt() and 0xFFFF
                                 if (bb.remaining() >= 4) bb.getInt()
                                 val pList = ArrayList<Int>()
                                 while (bb.remaining() >= 4) pList.add(bb.getInt())
+                                val data = if (dataStream.size() > 0) dataStream.toByteArray() else null
                                 finalResp = PtpResp(code, pList.toIntArray(), data)
                             }
                         }
                         else -> {
-                            // 忽略其他类型，继续读直到 Command Response(7)
+                            // 忽略其他包，继续读到 Command Response
                         }
                     }
                 }
-
-                finalResp ?: PtpResp(-1, intArrayOf(), data)
+                finalResp ?: PtpResp(-1, intArrayOf(), null)
             } catch (e: Throwable) {
                 PtpResp(-1, intArrayOf(), null)
             }
@@ -306,124 +362,152 @@ class SonyTransport(private val context: Context? = null) {
             emit(first)
         }
 
-        var busyCount = 0
-        var loggedBusy = false
-
+        var busy = 0
         while (running) {
-            val frameResp = sendCommand(0x1009, intArrayOf(0xFFFFC002.toInt()), 2)
-
-            if (frameResp.code == 0x2001 && frameResp.data != null) {
-                val jpeg = extractJpeg(frameResp.data)
+            val r = sendCommand(0x1009, intArrayOf(0xFFFFC002.toInt()), 2, timeoutMs = 3000)
+            if (r.code == 0x2001 && r.data != null) {
+                val jpeg = extractJpeg(r.data)
                 if (jpeg != null) {
-                    busyCount = 0
-                    loggedBusy = false
+                    busy = 0
                     emit(jpeg)
-                    delay(120)
+                    delay(80)
                     continue
                 }
             }
-
-            if (frameResp.code == 0x200f) {
-                busyCount++
-                if (!loggedBusy) {
-                    log("取景等待新帧(0x200f)，后台自动重试...")
-                    loggedBusy = true
-                }
-            } else {
-                busyCount++
-                if (!loggedBusy) {
-                    log("取帧状态 code=0x${frameResp.code.toString(16)}，后台重试...")
-                    loggedBusy = true
-                }
+            busy++
+            if (busy == 1 && r.code != 0x200f) {
+                log("取帧状态 code=0x${r.code.toString(16)}")
             }
-
-            if (busyCount >= 30) {
-                busyCount = 0
-                sendCommand(0x9209, intArrayOf(), 2) // 保活，不会影响画面
-            }
-            delay(200)
+            delay(180)
         }
     }.flowOn(Dispatchers.IO)
 
-    suspend fun captureAndDownload(): ByteArray? = withContext(Dispatchers.IO) {
-        try {
-            log("发送快门...")
-            val press = sendCommand(0x9207, intArrayOf(0xD2C2, 2), 0)
-            log("  快门按下 code=0x${press.code.toString(16)}")
-            delay(120)
+    private fun startBackgroundJobs() {
+        try { autoScope?.cancel() } catch (_: Throwable) {}
+        val sc = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        autoScope = sc
+        sc.launch { eventLoop() }
+        sc.launch { pollObjectsLoop() }
+    }
 
-            val release = sendCommand(0x9207, intArrayOf(0xD2C2, 1), 0)
-            log("  快门释放 code=0x${release.code.toString(16)}")
-
-            if (press.code != 0x2001 && release.code != 0x2001) {
-                val cap = sendCommand(0x100E, intArrayOf(0, 0), 0)
-                log("  InitiateCapture(0x100E) code=0x${cap.code.toString(16)}")
-            }
-
-            delay(2000)
-
-            var jpeg: ByteArray? = null
-            for (attempt in 1..3) {
-                val handlesResp = sendCommand(0x1007, intArrayOf(0xFFFFFFFF.toInt(), 0, 0), 2)
-                log("GetObjectHandles code=0x${handlesResp.code.toString(16)}")
-
-                if (handlesResp.code == 0x2001 && handlesResp.data != null) {
-                    val handles = parseHandles(handlesResp.data)
-                    log("  句柄数量: ${handles.size}")
-                    if (handles.isNotEmpty()) {
-                        val latest = handles.last()
-                        val obj = sendCommand(0x1009, intArrayOf(latest), 2)
-                        log("GetObject code=0x${obj.code.toString(16)}, size=${obj.data?.size ?: 0}")
-                        if (obj.code == 0x2001 && obj.data != null) {
-                            val j = extractJpeg(obj.data)
-                            if (j != null) {
-                                jpeg = j
-                                break
-                            }
+    // 事件通道：监听 ObjectAdded (0x4002)
+    private suspend fun eventLoop() {
+        val es = evtSocket ?: return
+        try { es.soTimeout = 1500 } catch (_: Throwable) {}
+        while (running) {
+            try {
+                val body = readFrame(es.getInputStream())
+                val bb = ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN)
+                val type = bb.getInt()
+                if (type == 8 && bb.remaining() >= 10) {
+                    if (bb.remaining() >= 4) bb.getInt() // connection number
+                    val eventCode = bb.getShort().toInt() and 0xFFFF
+                    if (bb.remaining() >= 4) bb.getInt() // transaction id
+                    val params = ArrayList<Int>()
+                    while (bb.remaining() >= 4) params.add(bb.getInt())
+                    if (eventCode == 0x4002 && params.isNotEmpty()) {
+                        val h = params[0]
+                        if (h > baselineHandle) baselineHandle = h
+                        val sc = autoScope
+                        if (sc != null) {
+                            sc.launch { handleNewObject(h) }
                         }
                     }
                 }
-                delay(800)
+            } catch (e: SocketTimeoutException) {
+                continue
+            } catch (e: Throwable) {
+                if (!running) break
+                delay(300)
             }
-
-            jpeg
-        } catch (e: Throwable) {
-            log("拍照异常: ${e.message}")
-            null
         }
     }
 
-    private fun parseHandles(data: ByteArray?): List<Int> {
-        if (data == null || data.size < 4) return emptyList()
-        val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
-        val list = ArrayList<Int>()
-        while (buf.remaining() >= 4) list.add(buf.getInt())
-        return list
+    // 兜底轮询对象句柄
+    private suspend fun pollObjectsLoop() {
+        while (running) {
+            val r = sendCommand(0x1007, intArrayOf(0xFFFFFFFF.toInt(), 0, 0), 2, timeoutMs = 3000)
+            if (r.code == 0x2013) {
+                if (!storeUnavailableNotified) {
+                    storeUnavailableNotified = true
+                    log("GetObjectHandles=0x2013 (StoreNotAvailable)：相机未暴露存储卡照片列表")
+                    withContext(Dispatchers.Main) {
+                        onStorageUnavailable?.invoke()
+                    }
+                }
+            } else if (r.code == 0x2001 && r.data != null) {
+                val handles = parseHandles(r.data)
+                val maxH = handles.maxOrNull() ?: 0
+                if (baselineHandle == -1) {
+                    baselineHandle = maxH
+                    for (h in handles) seenHandles.add(h)
+                } else {
+                    val newOnes = handles
+                        .filter { it > baselineHandle && !seenHandles.contains(it) }
+                        .sorted()
+                    if (handles.isNotEmpty()) {
+                        val m = handles.maxOrNull() ?: baselineHandle
+                        if (m > baselineHandle) baselineHandle = m
+                    }
+                    val sc = autoScope
+                    for (h in newOnes) {
+                        seenHandles.add(h)
+                        if (sc != null) sc.launch { handleNewObject(h) }
+                    }
+                }
+            }
+            delay(1200)
+        }
     }
 
-    private fun extractJpeg(data: ByteArray): ByteArray? {
-        var start = -1
-        var end = -1
-        for (i in 0 until data.size - 1) {
-            if (data[i] == 0xFF.toByte() && data[i + 1] == 0xD8.toByte()) {
-                start = i
-                break
+    private suspend fun handleNewObject(handle: Int) {
+        if (handle <= 0 || handle == 0xFFFFC002.toInt()) return
+        if (!seenHandles.add(handle)) return
+
+        photoLock.withLock {
+            try {
+                val info = sendCommand(0x1008, intArrayOf(handle), 2, timeoutMs = 5000)
+                val jpegKnown = if (info.code == 0x2001) isJpegObjectInfo(info.data) else null
+                if (jpegKnown == false) {
+                    log("跳过非JPG对象 handle=$handle")
+                    return@withLock
+                }
+
+                var jpegBytes: ByteArray? = null
+                for (attempt in 1..3) {
+                    val obj = sendCommand(0x1009, intArrayOf(handle), 2, timeoutMs = 30000)
+                    if (obj.code == 0x2001 && obj.data != null) {
+                        val j = extractJpeg(obj.data)
+                        if (j != null && j.size > 20000) {
+                            jpegBytes = j
+                            break
+                        } else {
+                            log("跳过非JPG或过小对象 handle=$handle size=${j?.size ?: 0}")
+                            return@withLock
+                        }
+                    }
+                    delay(700)
+                }
+
+                if (jpegBytes != null) {
+                    log("自动导入JPG原图 handle=$handle size=${jpegBytes.size}")
+                    onPhotoDownloaded?.invoke(jpegBytes)
+                } else {
+                    log("下载原图失败 handle=$handle")
+                }
+            } catch (e: Throwable) {
+                log("自动导入异常 handle=$handle: ${e.message}")
             }
         }
-        if (start < 0) return null
-        for (i in start + 2 until data.size - 1) {
-            if (data[i] == 0xFF.toByte() && data[i + 1] == 0xD9.toByte()) {
-                end = i + 2
-                break
-            }
-        }
-        return if (end < 0) null else data.copyOfRange(start, end)
     }
 
     suspend fun disconnect() = withContext(Dispatchers.IO) {
         running = false
-        pendingFirstFrame = null
-        try { sendCommand(0x1003, intArrayOf(), 0) } catch (_: Throwable) {}
+        try { autoScope?.cancel() } catch (_: Throwable) {}
+        autoScope = null
+        try {
+            if (cmdSocket != null) sendCommand(0x1003, intArrayOf(), 0, timeoutMs = 1000)
+        } catch (_: Throwable) {}
         closeSockets()
     }
 }
