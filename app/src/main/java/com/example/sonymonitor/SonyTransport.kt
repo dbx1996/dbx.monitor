@@ -74,29 +74,46 @@ class SonyTransport(private val context: Context? = null) {
             cs.connect(InetSocketAddress(host, port), 5000)
             cmdSocket = cs
 
-            log("发送 PTP/IP Init_Command...")
-            val guid = ByteArray(16)
-            SecureRandom().nextBytes(guid)
-            val nameBytes = "SonyMonitor".toByteArray(Charsets.UTF_16LE)
+            var connectedOk = false
+            var lastType = -1
 
-            val reqLen = 4 + 4 + 16 + nameBytes.size + 2 + 4
-            val b = ByteBuffer.allocate(reqLen).order(ByteOrder.LITTLE_ENDIAN)
-            b.putInt(reqLen)
-            b.putInt(1)
-            b.put(guid)
-            b.put(nameBytes)
-            b.putShort(0)
-            b.putInt(0x00010000)
+            for (attempt in 1..3) {
+                log("发送 PTP/IP Init_Command (第 $attempt 次)...")
+                val guid = ByteArray(16)
+                SecureRandom().nextBytes(guid)
+                val nameBytes = "SonyMonitor".toByteArray(Charsets.UTF_16LE)
 
-            cs.getOutputStream().write(b.array())
-            cs.getOutputStream().flush()
+                val reqLen = 4 + 4 + 16 + nameBytes.size + 2 + 4
+                val b = ByteBuffer.allocate(reqLen).order(ByteOrder.LITTLE_ENDIAN)
+                b.putInt(reqLen)
+                b.putInt(1)
+                b.put(guid)
+                b.put(nameBytes)
+                b.putShort(0)
+                b.putInt(0x00010000)
 
-            val ackRaw = readPacket(cs.getInputStream())
-            val ack = ByteBuffer.wrap(ackRaw).order(ByteOrder.LITTLE_ENDIAN)
-            val ackType = ack.getInt()
-            if (ackType != 2) throw IOException("Init_Ack 类型错误: $ackType")
-            connectionNumber = ack.getInt()
-            log("Init_Ack 成功 conn=$connectionNumber")
+                cs.getOutputStream().write(b.array())
+                cs.getOutputStream().flush()
+
+                val ackRaw = readPacket(cs.getInputStream())
+                val ack = ByteBuffer.wrap(ackRaw).order(ByteOrder.LITTLE_ENDIAN)
+                val ackType = ack.getInt()
+                lastType = ackType
+
+                if (ackType == 2) {
+                    connectionNumber = ack.getInt()
+                    log("Init_Ack 成功 conn=$connectionNumber")
+                    connectedOk = true
+                    break
+                } else {
+                    log("Init_Ack 返回类型 $ackType，等待重试...")
+                    delay(1500)
+                }
+            }
+
+            if (!connectedOk) {
+                throw IOException("Init_Ack 失败，最后类型=$lastType。请重开相机电脑遥控再试")
+            }
 
             log("建立事件通道...")
             val es = Socket()
@@ -200,40 +217,12 @@ class SonyTransport(private val context: Context? = null) {
             throw IOException("期望 Command Response(7)，得到 $type")
         }
 
-        val rDpi = rb.getInt()
         val code = rb.getShort().toInt() and 0xFFFF
-        val rTid = rb.getInt()
+        rb.getInt()
 
         val list = ArrayList<Int>()
         while (rb.remaining() >= 4) {
             list.add(rb.getInt())
-        }
-
-        if (data == null && rDpi == 2) {
-            val next = readPacket(input)
-            val nb = ByteBuffer.wrap(next).order(ByteOrder.LITTLE_ENDIAN)
-            if (nb.getInt() == 9) {
-                if (nb.remaining() >= 12) {
-                    nb.getInt()
-                    nb.getLong()
-                }
-                val out = ByteArrayOutputStream()
-                while (true) {
-                    val dpkt = readPacket(input)
-                    val db = ByteBuffer.wrap(dpkt).order(ByteOrder.LITTLE_ENDIAN)
-                    val dtype = db.getInt()
-                    if (db.remaining() >= 4) db.getInt()
-                    if (dtype == 0x0A) {
-                        if (dpkt.size > 8) out.write(dpkt, 8, dpkt.size - 8)
-                    } else if (dtype == 0x0B) {
-                        if (dpkt.size > 8) out.write(dpkt, 8, dpkt.size - 8)
-                        break
-                    } else {
-                        break
-                    }
-                }
-                data = out.toByteArray()
-            }
         }
 
         PtpResp(code, list.toIntArray(), data)
