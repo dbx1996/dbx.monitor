@@ -3,6 +3,7 @@ package com.example.sonymonitor
 import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -103,6 +104,15 @@ private fun isJpegObjectInfo(data: ByteArray?): Boolean? {
     }
 }
 
+// PTP ObjectInfo 的 ObjectCompressedSize 在偏移 8（4字节小端）
+private fun parseObjectSize(data: ByteArray?): Int {
+    if (data == null || data.size < 12) return -1
+    val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+    bb.position(8)
+    val size = bb.getInt()
+    return if (size < 0) -1 else size
+}
+
 private fun hexHead(data: ByteArray?, n: Int = 16): String {
     if (data == null || data.isEmpty()) return "-"
     val c = minOf(data.size, n)
@@ -113,6 +123,8 @@ private fun hexHead(data: ByteArray?, n: Int = 16): String {
     }
     return sb.toString()
 }
+
+private fun hex32(v: Int): String = String.format(Locale.US, "0x%08X", v)
 
 data class PtpResp(
     val code: Int,
@@ -144,14 +156,15 @@ class SonyTransport(private val context: Context? = null) {
     private var pendingFirstFrame: ByteArray? = null
 
     private var autoScope: CoroutineScope? = null
+    private var photoTriggerJob: Job? = null
 
     @Volatile
-    private var lastVirtualTriggerTime = 0L
+    private var lastPhotoTriggerTime = 0L
 
     private var eventCountLogged = 0
 
-    private val virtualPhotoHandle = 0xFFFFC001.toInt()
     private val liveViewHandle = 0xFFFFC002.toInt()
+    private val virtualPhotoHandle = 0xFFFFC001.toInt()
 
     private fun log(msg: String) {
         onLog?.invoke(msg)
@@ -167,6 +180,8 @@ class SonyTransport(private val context: Context? = null) {
     fun closeNow() {
         running = false
         pauseLiveView = false
+        try { photoTriggerJob?.cancel() } catch (_: Throwable) {}
+        photoTriggerJob = null
         try { autoScope?.cancel() } catch (_: Throwable) {}
         autoScope = null
         closeSockets()
@@ -189,7 +204,9 @@ class SonyTransport(private val context: Context? = null) {
         pauseLiveView = false
         pendingFirstFrame = null
         eventCountLogged = 0
-        lastVirtualTriggerTime = 0L
+        lastPhotoTriggerTime = 0L
+        try { photoTriggerJob?.cancel() } catch (_: Throwable) {}
+        photoTriggerJob = null
         try { autoScope?.cancel() } catch (_: Throwable) {}
         autoScope = null
         closeSockets()
@@ -242,7 +259,7 @@ class SonyTransport(private val context: Context? = null) {
             log("  首帧 code=0x${testFrame.code.toString(16)}, 数据=${testFrame.data?.size ?: 0}")
         }
 
-        log("PC Remote 模式：不轮询存储列表，改为监听 0xC201 虚拟句柄 0xFFFFC001 自动导入")
+        log("PC Remote 模式：等待 0xC234 完成事件后下载 0xFFFFC001")
 
         running = true
         startBackgroundJobs()
@@ -426,7 +443,6 @@ class SonyTransport(private val context: Context? = null) {
         sc.launch { eventLoop() }
     }
 
-    // 标准 PTP/IP Event 包 = type(4) + eventCode(2) + transactionId(4) + params(4*n)
     private suspend fun eventLoop() {
         val es = evtSocket ?: return
         try { es.soTimeout = 0 } catch (_: Throwable) {}
@@ -441,32 +457,24 @@ class SonyTransport(private val context: Context? = null) {
                     val params = ArrayList<Int>()
                     while (bb.remaining() >= 4) params.add(bb.getInt())
 
-                    // 过滤高频心跳 0xC203，避免刷日志
-                    if (eventCode != 0xC203 && eventCountLogged < 80) {
+                    if (eventCode != 0xC203 && eventCountLogged < 100) {
                         eventCountLogged++
                         log("事件: code=0x${eventCode.toString(16)} tid=$eventTid params=${params.joinToString(",")}")
                     }
 
-                    // 关键：0xC201 是新照片虚拟句柄 0xFFFFC001（-16383）
-                    if (eventCode == 0xC201 && params.isNotEmpty()) {
-                        val h = params[0]
-                        if (h != liveViewHandle) {
-                            val now = System.currentTimeMillis()
-                            if (now - lastVirtualTriggerTime > 700) {
-                                lastVirtualTriggerTime = now
-                                log("收到拍照事件 0xC201 handle=0x${h.toUInt().toString(16)}，准备下载")
-                                val sc = autoScope
-                                if (sc != null) sc.launch { downloadVirtualPhoto(h) }
+                    when (eventCode) {
+                        0xC201 -> {
+                            if (params.isNotEmpty()) {
+                                val h = params[0]
+                                if (h != liveViewHandle) {
+                                    log("收到拍照预事件 0xC201 handle=${hex32(h)}，等待完成事件再下载")
+                                    schedulePhotoDownload(h, delayMs = 700)
+                                }
                             }
                         }
-                    } else if (eventCode == 0xC234) {
-                        // 后备：如果 0xC201 没触发或漏了，0xC234 也尝试拉一次虚拟句柄
-                        val now = System.currentTimeMillis()
-                        if (now - lastVirtualTriggerTime > 1500) {
-                            lastVirtualTriggerTime = now
-                            log("收到完成事件 0xC234，尝试下载虚拟句柄 0xFFFFC001")
-                            val sc = autoScope
-                            if (sc != null) sc.launch { delay(300); downloadVirtualPhoto(virtualPhotoHandle) }
+                        0xC234 -> {
+                            log("收到拍摄完成事件 0xC234，准备下载 0xFFFFC001")
+                            schedulePhotoDownload(virtualPhotoHandle, delayMs = 250)
                         }
                     }
                 }
@@ -477,36 +485,78 @@ class SonyTransport(private val context: Context? = null) {
         }
     }
 
-    private suspend fun downloadVirtualPhoto(handle: Int) {
+    private fun schedulePhotoDownload(handle: Int, delayMs: Long) {
+        val now = System.currentTimeMillis()
+        if (now - lastPhotoTriggerTime < 500) {
+            return
+        }
+        lastPhotoTriggerTime = now
+
+        try { photoTriggerJob?.cancel() } catch (_: Throwable) {}
+        val sc = autoScope ?: return
+        photoTriggerJob = sc.launch {
+            delay(delayMs)
+            downloadVirtualPhotoWithRetry(handle)
+        }
+    }
+
+    private suspend fun downloadVirtualPhotoWithRetry(handle: Int) {
         photoLock.withLock {
             pauseLiveView = true
             try {
-                log("开始下载照片 handle=0x${handle.toUInt().toString(16)}")
+                log("开始下载照片 handle=${hex32(handle)}")
 
-                // 1. 优先 GetObject(0x1009)
-                var jpeg: ByteArray? = null
-                for (attempt in 1..3) {
-                    val obj = sendCommand(0x1009, intArrayOf(handle), 2, timeoutMs = 60000)
-                    log("GetObject(0x1009) 第${attempt}次 code=0x${obj.code.toString(16)} size=${obj.data?.size ?: 0}")
-                    if (obj.code == 0x2001 && obj.data != null) {
-                        jpeg = extractJpeg(obj.data)
-                        if (jpeg != null && jpeg.size > 5000) break
-                        log("  数据无JPEG头 头=${hexHead(obj.data)}")
+                var successJpeg: ByteArray? = null
+                var lastCode = -1
+
+                for (attempt in 1..10) {
+                    if (!running) break
+
+                    // 1. 先查 ObjectInfo，确认对象是否就绪以及格式
+                    val info = sendCommand(0x1008, intArrayOf(handle), 2, timeoutMs = 3000)
+                    lastCode = info.code
+                    val name = parseObjectName(info.data)
+                    val isJpeg = if (info.code == 0x2001) isJpegObjectInfo(info.data) else null
+                    val size = if (info.code == 0x2001) parseObjectSize(info.data) else -1
+
+                    if (attempt == 1 || info.code == 0x2001) {
+                        log("第${attempt}次 GetObjectInfo(0x1008) code=0x${info.code.toString(16)} name=${name ?: "?"} jpeg=$isJpeg size=$size")
                     }
-                    delay(400)
+
+                    if (info.code == 0x2001 && isJpeg == false) {
+                        log("对象不是JPG（可能是RAW），按规则跳过")
+                        return@withLock
+                    }
+
+                    // 2. 尝试 GetObject (0x1009)
+                    val obj = sendCommand(0x1009, intArrayOf(handle), 2, timeoutMs = 30000)
+                    lastCode = obj.code
+                    if (obj.code == 0x2001 && obj.data != null) {
+                        val j = extractJpeg(obj.data)
+                        log("GetObject(0x1009) 成功 raw=${obj.data.size} JPEG=${j?.size ?: 0}")
+                        if (j != null && j.size > 10000) {
+                            successJpeg = j
+                            break
+                        }
+                    } else {
+                        log("第${attempt}次 GetObject(0x1009) code=0x${obj.code.toString(16)} data=${obj.data?.size ?: 0}")
+                    }
+
+                    // 3. 尝试 GetPartialObject (0x101B) 分块
+                    val partial = downloadByPartial(handle, size)
+                    if (partial != null) {
+                        successJpeg = partial
+                        break
+                    }
+
+                    delay(350)
                 }
 
-                // 2. 如果 GetObject 失败，试 GetPartialObject(0x101B) 分块
-                if (jpeg == null) {
-                    log("GetObject 未拿到JPG，尝试 0x101B 分块下载")
-                    jpeg = downloadByPartial(handle)
-                }
-
-                if (jpeg != null) {
-                    log("下载成功 handle=0x${handle.toUInt().toString(16)} JPEG=${jpeg.size}B")
-                    onPhotoDownloaded?.invoke(jpeg)
+                if (successJpeg != null) {
+                    log("下载成功 handle=${hex32(handle)} JPEG=${successJpeg.size}B")
+                    onPhotoDownloaded?.invoke(successJpeg)
                 } else {
-                    log("下载失败 handle=0x${handle.toUInt().toString(16)}")
+                    log("下载失败 handle=${hex32(handle)} 最后错误码=0x${lastCode.toString(16)}")
                 }
             } catch (e: Throwable) {
                 log("下载异常: ${e.javaClass.simpleName}: ${e.message}")
@@ -516,29 +566,30 @@ class SonyTransport(private val context: Context? = null) {
         }
     }
 
-    private suspend fun downloadByPartial(handle: Int): ByteArray? {
+    private suspend fun downloadByPartial(handle: Int, knownSize: Int): ByteArray? {
         val out = ByteArrayOutputStream()
         var offset = 0
-        val chunk = 2 * 1024 * 1024 // 2MB 分块
-        var totalRead = 0
-        val maxTotal = 80 * 1024 * 1024
+        val chunk = 2 * 1024 * 1024
+        val maxTotal = if (knownSize in 1..120_000_000) knownSize else 80 * 1024 * 1024
 
-        while (totalRead < maxTotal) {
+        while (out.size() < maxTotal) {
+            val toRead = minOf(chunk, maxTotal - out.size())
             val resp = sendCommand(
                 0x101B,
-                intArrayOf(handle, offset, chunk),
+                intArrayOf(handle, offset, toRead),
                 2,
                 timeoutMs = 30000
             )
             if (resp.code != 0x2001 || resp.data == null || resp.data.isEmpty()) {
-                log("0x101B 分块结束/失败 offset=$offset code=0x${resp.code.toString(16)} size=${resp.data?.size ?: 0}")
+                if (out.size() == 0) {
+                    log("0x101B 失败 offset=$offset code=0x${resp.code.toString(16)}")
+                }
                 break
             }
             out.write(resp.data)
             offset += resp.data.size
-            totalRead += resp.data.size
-            log("0x101B 已读 ${totalRead}B")
-            if (resp.data.size < chunk) break
+            log("0x101B 已读 ${out.size()}B")
+            if (resp.data.size < toRead) break
         }
 
         val all = out.toByteArray()
@@ -549,6 +600,8 @@ class SonyTransport(private val context: Context? = null) {
     suspend fun disconnect() = withContext(Dispatchers.IO) {
         running = false
         pauseLiveView = false
+        try { photoTriggerJob?.cancel() } catch (_: Throwable) {}
+        photoTriggerJob = null
         try { autoScope?.cancel() } catch (_: Throwable) {}
         autoScope = null
         try {
