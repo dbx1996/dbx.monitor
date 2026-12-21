@@ -10,7 +10,7 @@
     <application
         android:icon="@drawable/ic_launcher"
         android:roundIcon="@drawable/ic_launcher"
-        android:label="索尼监视器"
+        android:label="DBX监视器"
         android:largeHeap="true"
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
