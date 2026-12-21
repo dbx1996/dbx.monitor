@@ -8,7 +8,10 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -31,36 +34,61 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class MainActivity : Activity() {
 
     private var transport: SonyTransport? = null
     private var job: Job? = null
-    private var imageView: ImageView? = null
-    private var logView: TextView? = null
-    private var logScroll: ScrollView? = null
-    private val logBuilder = StringBuilder()
 
-    private var currentPreview: Bitmap? = null
+    private var previewImage: ImageView? = null
+    private var histogramView: HistogramView? = null
+    private var lutListContainer: LinearLayout? = null
+    private var logScroll: ScrollView? = null
+    private var logTextView: TextView? = null
+
+    private val logBuilder = StringBuilder()
+    private var rawPreview: Bitmap? = null
+    private var displayedPreview: Bitmap? = null
     private var currentLut: CubeLut? = null
+    private var currentLutName: String = "原图"
+    private val lutCache = HashMap<String, CubeLut>()
+
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private val prefs by lazy { getSharedPreferences("sony_monitor_ui", Context.MODE_PRIVATE) }
+    private val lutDir: File by lazy { File(filesDir, "luts").apply { mkdirs() } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         showConnectScreen()
     }
 
-    private fun dp(v: Int): Int {
-        return (v * resources.displayMetrics.density).toInt()
-    }
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun appendLog(msg: String) {
         runOnUiThread {
             logBuilder.append(msg).append('\n')
-            logView?.text = logBuilder.toString()
+            logTextView?.text = logBuilder.toString()
             logScroll?.post { logScroll?.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun makeSmallButton(text: String, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            this.text = text
+            textSize = 12f
+            setPadding(dp(8), 0, dp(8), 0)
+            minimumHeight = 0
+            minimumWidth = 0
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(36)
+            ).apply { marginEnd = dp(4) }
+            setOnClickListener { onClick() }
         }
     }
 
@@ -72,20 +100,23 @@ class MainActivity : Activity() {
         if (old != null) {
             scope.launch { old.disconnect() }
         }
-        imageView = null
-        logView = null
+        previewImage = null
+        histogramView = null
+        lutListContainer = null
         logScroll = null
-        currentPreview = null
+        logTextView = null
+        rawPreview = null
+        displayedPreview = null
 
         val root = ScrollView(this)
         val ll = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 48, 48, 48)
+            setPadding(dp(32), dp(32), dp(32), dp(32))
         }
         root.addView(ll)
 
         ll.addView(TextView(this).apply {
-            text = "连接索尼 A7CR（全屏监视器）"
+            text = "连接索尼 A7CR 监视器"
             textSize = 22f
         })
 
@@ -102,9 +133,9 @@ class MainActivity : Activity() {
         ll.addView(etPort)
 
         ll.addView(TextView(this).apply {
-            text = "提示：手机连相机 Wi-Fi 后关闭 VPN 和移动数据。"
+            text = "提示：手机连相机 Wi-Fi 后关闭 VPN 和移动数据；连上后上方是取景框，下面左 LUT 列表、右直方图。"
             textSize = 13f
-            setPadding(0, 16, 0, 16)
+            setPadding(0, dp(16), 0, dp(16))
         })
 
         ll.addView(Button(this).apply {
@@ -122,10 +153,11 @@ class MainActivity : Activity() {
     private fun startDiagnose(host: String, port: Int) {
         job?.cancel()
         logBuilder.setLength(0)
-        currentPreview = null
+        rawPreview = null
+        displayedPreview = null
 
         showMonitorScreen()
-        appendLog("=== 开始连接 $host:$port ===")
+        Toast.makeText(this, "正在连接相机...", Toast.LENGTH_SHORT).show()
 
         job = scope.launch {
             val t = SonyTransport(applicationContext)
@@ -133,113 +165,252 @@ class MainActivity : Activity() {
             t.onLog = { msg -> appendLog(msg) }
 
             val ok = withContext(Dispatchers.IO) { t.connectAndDiagnose(host, port) }
-            if (ok) {
-                appendLog("开始接收实时取景...")
-                t.liveViewFrames().collect { frame ->
-                    val bmp = withContext(Dispatchers.Default) {
-                        val raw = BitmapFactory.decodeByteArray(frame, 0, frame.size)
-                        if (raw == null) null else applyLut(scaleDown(raw, 960), currentLut)
+            if (!ok) {
+                appendLog("诊断结束：连接未完成，请点“日志”查看或复制发我。")
+                runOnUiThread {
+                    logScroll?.visibility = View.VISIBLE
+                }
+                return@launch
+            }
+
+            appendLog("开始接收实时取景...")
+            t.liveViewFrames()
+                .buffer(1, BufferOverflow.DROP_OLDEST)
+                .collect { frame ->
+                    val pair = withContext(Dispatchers.Default) {
+                        val raw = decodeScaled(frame, 720)
+                        if (raw == null) null else {
+                            val disp = applyLut(raw, currentLut)
+                            Pair(raw, disp)
+                        }
                     }
-                    if (bmp != null) {
-                        currentPreview = bmp
-                        imageView?.setImageBitmap(bmp)
+                    if (pair != null) {
+                        rawPreview = pair.first
+                        displayedPreview = pair.second
+                        previewImage?.setImageBitmap(pair.second)
+                        histogramView?.updateBitmap(pair.second)
                     }
                 }
-            } else {
-                appendLog("诊断结束：连接未完成，请点“日志”查看，或复制发我。")
-            }
         }
     }
 
     private fun showMonitorScreen() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        val root = FrameLayout(this).apply {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
         }
 
-        // 取景框全屏
+        // ===== 1. 取景框（占上方大区域） =====
+        val previewContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+
         val iv = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.BLACK)
         }
-        root.addView(iv, FrameLayout.LayoutParams(
+        previewContainer.addView(iv, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
 
-        // 半透明日志浮层
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.argb(190, 0, 0, 0))
-            visibility = View.VISIBLE
-        }
-        val tv = TextView(this).apply {
-            textSize = 12f
-            setTextColor(Color.WHITE)
-            setTextIsSelectable(true)
-            setPadding(24, 24, 24, 24)
-            text = logBuilder.toString()
-        }
-        scroll.addView(tv)
-        val logParams = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(260)
-        ).apply {
-            gravity = Gravity.BOTTOM
-            bottomMargin = dp(64)
-        }
-        root.addView(scroll, logParams)
-
-        // 底部按钮条
-        val bottomBar = LinearLayout(this).apply {
+        // 取景框顶部半透明工具条
+        val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.argb(200, 0, 0, 0))
-            setPadding(8, 6, 8, 6)
+            setBackgroundColor(Color.argb(140, 0, 0, 0))
+            setPadding(dp(6), dp(4), dp(6), dp(4))
         }
-
-        bottomBar.addView(Button(this).apply {
-            text = "拍照存LUT"
-            setOnClickListener { capturePhoto() }
-        })
-
-        bottomBar.addView(Button(this).apply {
-            text = "加载LUT"
-            setOnClickListener { pickLut() }
-        })
-
-        bottomBar.addView(Button(this).apply {
-            text = "日志"
-            setOnClickListener {
-                scroll.visibility = if (scroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            }
-        })
-
-        bottomBar.addView(Button(this).apply {
-            text = "复制日志"
-            setOnClickListener {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("SonyMonitorLog", logBuilder.toString()))
-                Toast.makeText(this@MainActivity, "日志已复制", Toast.LENGTH_SHORT).show()
-            }
-        })
-
-        bottomBar.addView(Button(this).apply {
-            text = "返回"
-            setOnClickListener { showConnectScreen() }
-        })
-
-        val barParams = FrameLayout.LayoutParams(
+        topBar.addView(makeSmallButton("拍照存LUT") { capturePhoto() })
+        topBar.addView(makeSmallButton("日志") { toggleLog() })
+        topBar.addView(makeSmallButton("复制日志") { copyLog() })
+        topBar.addView(makeSmallButton("返回") { showConnectScreen() })
+        previewContainer.addView(topBar, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply {
-            gravity = Gravity.BOTTOM
-        }
-        root.addView(bottomBar, barParams)
+            gravity = Gravity.TOP
+        })
 
-        imageView = iv
-        logView = tv
+        // 日志浮层（默认收起）
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.argb(190, 0, 0, 0))
+            visibility = View.GONE
+        }
+        val tv = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setTextIsSelectable(true)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            text = logBuilder.toString()
+        }
+        scroll.addView(tv)
+        previewContainer.addView(scroll, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(180)
+        ).apply {
+            gravity = Gravity.BOTTOM
+            bottomMargin = dp(4)
+        })
+
+        // ===== 底部：2 左 LUT 列表 + 3 右直方图 =====
+        val bottomPanels = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.rgb(18, 18, 18))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(190)
+            )
+        }
+
+        // 左：LUT 列表
+        val lutPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(6), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        }
+        val lutHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        lutHeader.addView(TextView(this).apply {
+            text = "LUT 列表"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        lutHeader.addView(makeSmallButton("导入") { pickLut() })
+        lutPanel.addView(lutHeader)
+
+        val lutScroll = ScrollView(this)
+        val lutList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        lutScroll.addView(lutList)
+        lutPanel.addView(lutScroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            0,
+            1f
+        ))
+
+        // 右：直方图
+        val histPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(4), dp(6), dp(4))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        }
+        histPanel.addView(TextView(this).apply {
+            text = "直方图"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+        })
+        val hv = HistogramView(this)
+        histPanel.addView(hv, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            0,
+            1f
+        ))
+
+        bottomPanels.addView(lutPanel)
+        bottomPanels.addView(histPanel)
+
+        root.addView(previewContainer)
+        root.addView(bottomPanels)
+
+        previewImage = iv
+        histogramView = hv
+        lutListContainer = lutList
         logScroll = scroll
+        logTextView = tv
         setContentView(root)
+
+        refreshLutList()
+        val savedName = prefs.getString("selected_lut", "原图") ?: "原图"
+        selectLutByName(savedName)
+    }
+
+    private fun toggleLog() {
+        val s = logScroll ?: return
+        if (s.visibility == View.VISIBLE) {
+            s.visibility = View.GONE
+        } else {
+            s.visibility = View.VISIBLE
+            logTextView?.text = logBuilder.toString()
+            s.post { s.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun copyLog() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("SonyMonitorLog", logBuilder.toString()))
+        Toast.makeText(this, "日志已复制", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun listLutFiles(): List<File> {
+        val files = lutDir.listFiles { f -> f.isFile && f.name.endsWith(".cube", ignoreCase = true) } ?: emptyArray()
+        return files.sortedBy { it.name.lowercase() }
+    }
+
+    private fun refreshLutList() {
+        val container = lutListContainer ?: return
+        container.removeAllViews()
+
+        val names = ArrayList<String>()
+        names.add("原图")
+        for (f in listLutFiles()) {
+            names.add(f.nameWithoutExtension)
+        }
+
+        for (name in names) {
+            val selected = name == currentLutName
+            val item = TextView(this).apply {
+                text = name
+                textSize = 12f
+                setPadding(dp(6), dp(6), dp(6), dp(6))
+                setTextColor(if (selected) Color.BLACK else Color.WHITE)
+                setBackgroundColor(if (selected) Color.rgb(255, 165, 0) else Color.rgb(35, 35, 35))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(3) }
+                setOnClickListener { selectLutByName(name) }
+            }
+            container.addView(item)
+        }
+    }
+
+    private fun selectLutByName(name: String) {
+        currentLutName = name
+        prefs.edit().putString("selected_lut", name).apply()
+        refreshLutList()
+
+        scope.launch {
+            val lut = if (name == "原图") null else withContext(Dispatchers.Default) {
+                lutCache[name] ?: run {
+                    val f = File(lutDir, "$name.cube")
+                    val parsed = if (f.exists()) parseCubeLut(f.readText()) else null
+                    if (parsed != null) lutCache[name] = parsed
+                    parsed
+                }
+            }
+            if (currentLutName != name) return@launch
+            currentLut = lut
+
+            val raw = rawPreview
+            if (raw != null) {
+                val disp = withContext(Dispatchers.Default) { applyLut(raw, lut) }
+                displayedPreview = disp
+                previewImage?.setImageBitmap(disp)
+                histogramView?.updateBitmap(disp)
+            }
+            appendLog("已选择 LUT: $name")
+        }
     }
 
     private fun pickLut() {
@@ -256,19 +427,36 @@ class MainActivity : Activity() {
             val uri: Uri = data.data!!
             try {
                 val text = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                if (text != null) {
-                    val lut = parseCubeLut(text)
-                    if (lut != null) {
-                        currentLut = lut
-                        appendLog("LUT 已加载：${uri.lastPathSegment}")
-                        currentPreview?.let {
-                            imageView?.setImageBitmap(applyLut(it, currentLut))
-                        }
-                        Toast.makeText(this, "LUT 已加载", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(this, "不是有效的 .cube LUT", Toast.LENGTH_LONG).show()
-                    }
+                if (text == null) {
+                    Toast.makeText(this, "读取 LUT 失败：空文件", Toast.LENGTH_LONG).show()
+                    return
                 }
+                val parsed = parseCubeLut(text)
+                if (parsed == null) {
+                    Toast.makeText(this, "不是有效的 .cube LUT", Toast.LENGTH_LONG).show()
+                    return
+                }
+
+                var base = (uri.lastPathSegment ?: "lut_${System.currentTimeMillis()}")
+                    .substringAfterLast('/')
+                    .substringAfterLast(':')
+                if (base.endsWith(".cube", ignoreCase = true)) {
+                    base = base.substring(0, base.length - 5)
+                }
+                base = base.replace(Regex("[^a-zA-Z0-9_\\-\\u4e00-\\u9fa5]"), "_")
+                if (base.isBlank()) base = "lut_${System.currentTimeMillis()}"
+
+                var candidate = base
+                var index = 2
+                while (File(lutDir, "$candidate.cube").exists()) {
+                    candidate = "${base}_$index"
+                    index++
+                }
+
+                File(lutDir, "$candidate.cube").writeText(text)
+                lutCache[candidate] = parsed
+                Toast.makeText(this, "LUT 已保存：$candidate", Toast.LENGTH_SHORT).show()
+                selectLutByName(candidate)
             } catch (e: Throwable) {
                 Toast.makeText(this, "读取 LUT 失败: ${e.message}", Toast.LENGTH_LONG).show()
             }
@@ -284,20 +472,21 @@ class MainActivity : Activity() {
 
         scope.launch {
             Toast.makeText(this@MainActivity, "拍照中，等待相机回传...", Toast.LENGTH_SHORT).show()
+            appendLog("开始拍照...")
             val jpeg = t.captureAndDownload()
 
             val saved = withContext(Dispatchers.Default) {
                 var finalBmp: Bitmap? = null
                 if (jpeg != null) {
-                    val raw = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+                    val raw = decodeScaled(jpeg, 2400)
                     if (raw != null) {
                         finalBmp = applyLut(raw, currentLut)
                     }
                 }
                 if (finalBmp == null) {
-                    val fallback = currentPreview
+                    val fallback = rawPreview ?: displayedPreview
                     if (fallback != null) {
-                        appendLog("未取到相机原图，使用当前取景帧保存")
+                        appendLog("未取到相机原图，使用当前取景帧套 LUT 保存")
                         finalBmp = applyLut(fallback, currentLut)
                     }
                 }
@@ -309,11 +498,32 @@ class MainActivity : Activity() {
             }
 
             if (saved != null) {
+                appendLog("照片已保存到相册 Pictures/SonyMonitor")
                 Toast.makeText(this@MainActivity, "已保存套好 LUT 的照片到相册", Toast.LENGTH_LONG).show()
             } else {
+                appendLog("保存失败：没有取到照片")
                 Toast.makeText(this@MainActivity, "保存失败：没有取到照片", Toast.LENGTH_LONG).show()
             }
         }
+    }
+
+    private fun decodeScaled(bytes: ByteArray, maxWidth: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var sample = 1
+        while ((bounds.outWidth / sample) > maxWidth * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        if (bmp.width <= maxWidth) return bmp
+
+        val h = (bmp.height * maxWidth / bmp.width).coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(bmp, maxWidth, h, true)
+        if (scaled !== bmp) bmp.recycle()
+        return scaled
     }
 
     private fun saveBitmapToGallery(bmp: Bitmap, name: String): Uri? {
@@ -335,12 +545,6 @@ class MainActivity : Activity() {
         } catch (e: Throwable) {
             null
         }
-    }
-
-    private fun scaleDown(src: Bitmap, maxWidth: Int): Bitmap {
-        if (src.width <= maxWidth) return src
-        val h = (src.height * maxWidth / src.width).coerceAtLeast(1)
-        return Bitmap.createScaledBitmap(src, maxWidth, h, true)
     }
 
     private fun applyLut(src: Bitmap, lut: CubeLut?): Bitmap {
@@ -412,4 +616,85 @@ class MainActivity : Activity() {
     }
 
     data class CubeLut(val size: Int, val data: FloatArray)
+}
+
+class HistogramView(context: Context) : View(context) {
+
+    private val rBins = IntArray(256)
+    private val gBins = IntArray(256)
+    private val bBins = IntArray(256)
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(60, 60, 60)
+        strokeWidth = 1f
+    }
+
+    fun updateBitmap(bmp: Bitmap?) {
+        rBins.fill(0)
+        gBins.fill(0)
+        bBins.fill(0)
+
+        if (bmp != null) {
+            val w = bmp.width
+            val h = bmp.height
+            val pixels = IntArray(w * h)
+            bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+
+            val step = if (pixels.size > 80000) 3 else 1
+            var i = 0
+            while (i < pixels.size) {
+                val c = pixels[i]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                rBins[r]++
+                gBins[g]++
+                bBins[b]++
+                i += step
+            }
+        }
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        canvas.drawColor(Color.rgb(10, 10, 10))
+
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        for (i in 1..3) {
+            val x = w * i / 4f
+            canvas.drawLine(x, 0f, x, h, gridPaint)
+        }
+        canvas.drawLine(0f, h / 2f, w, h / 2f, gridPaint)
+
+        val maxVal = maxOf(
+            rBins.maxOrNull() ?: 0,
+            gBins.maxOrNull() ?: 0,
+            bBins.maxOrNull() ?: 0,
+            1
+        ).toFloat()
+
+        drawChannel(canvas, rBins, maxVal, w, h, Color.argb(190, 255, 60, 60))
+        drawChannel(canvas, gBins, maxVal, w, h, Color.argb(190, 60, 220, 90))
+        drawChannel(canvas, bBins, maxVal, w, h, Color.argb(190, 60, 140, 255))
+    }
+
+    private fun drawChannel(canvas: Canvas, bins: IntArray, maxVal: Float, w: Float, h: Float, color: Int) {
+        val path = Path()
+        path.moveTo(0f, h)
+        for (i in 0..255) {
+            val x = w * i / 255f
+            val v = bins[i] / maxVal
+            val y = h - (Math.sqrt(v.toDouble()).toFloat() * h)
+            path.lineTo(x, y)
+        }
+        path.lineTo(w, h)
+        path.close()
+        fillPaint.color = color
+        fillPaint.style = Paint.Style.FILL
+        canvas.drawPath(path, fillPaint)
+    }
 }
