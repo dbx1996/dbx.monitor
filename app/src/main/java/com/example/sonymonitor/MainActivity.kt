@@ -15,9 +15,12 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -37,6 +40,7 @@ class MainActivity : Activity() {
     private var job: Job? = null
     private var imageView: ImageView? = null
     private var logView: TextView? = null
+    private var logScroll: ScrollView? = null
     private val logBuilder = StringBuilder()
 
     private var currentPreview: Bitmap? = null
@@ -48,14 +52,20 @@ class MainActivity : Activity() {
         showConnectScreen()
     }
 
+    private fun dp(v: Int): Int {
+        return (v * resources.displayMetrics.density).toInt()
+    }
+
     private fun appendLog(msg: String) {
         runOnUiThread {
             logBuilder.append(msg).append('\n')
             logView?.text = logBuilder.toString()
+            logScroll?.post { logScroll?.fullScroll(View.FOCUS_DOWN) }
         }
     }
 
     private fun showConnectScreen() {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         job?.cancel()
         val old = transport
         transport = null
@@ -64,6 +74,7 @@ class MainActivity : Activity() {
         }
         imageView = null
         logView = null
+        logScroll = null
         currentPreview = null
 
         val root = ScrollView(this)
@@ -74,7 +85,7 @@ class MainActivity : Activity() {
         root.addView(ll)
 
         ll.addView(TextView(this).apply {
-            text = "连接索尼 A7CR（全量诊断模式）"
+            text = "连接索尼 A7CR（全屏监视器）"
             textSize = 22f
         })
 
@@ -91,23 +102,18 @@ class MainActivity : Activity() {
         ll.addView(etPort)
 
         ll.addView(TextView(this).apply {
-            text = "提示：手机连相机Wi-Fi后关闭VPN和移动数据；若持续Type=5，请把相机“电脑遥控”关闭再开。"
+            text = "提示：手机连相机 Wi-Fi 后关闭 VPN 和移动数据。"
             textSize = 13f
             setPadding(0, 16, 0, 16)
         })
 
         ll.addView(Button(this).apply {
-            text = "全量诊断并连接"
+            text = "连接相机"
             setOnClickListener {
                 val host = etIp.text.toString().trim()
                 val port = etPort.text.toString().trim().toIntOrNull() ?: 15740
                 startDiagnose(host, port)
             }
-        })
-
-        ll.addView(Button(this).apply {
-            text = "加载 LUT 文件 (.cube)"
-            setOnClickListener { pickLut() }
         })
 
         setContentView(root)
@@ -119,6 +125,7 @@ class MainActivity : Activity() {
         currentPreview = null
 
         showMonitorScreen()
+        appendLog("=== 开始连接 $host:$port ===")
 
         job = scope.launch {
             val t = SonyTransport(applicationContext)
@@ -131,7 +138,7 @@ class MainActivity : Activity() {
                 t.liveViewFrames().collect { frame ->
                     val bmp = withContext(Dispatchers.Default) {
                         val raw = BitmapFactory.decodeByteArray(frame, 0, frame.size)
-                        if (raw == null) null else applyLut(scaleDown(raw, 480), currentLut)
+                        if (raw == null) null else applyLut(scaleDown(raw, 960), currentLut)
                     }
                     if (bmp != null) {
                         currentPreview = bmp
@@ -139,54 +146,75 @@ class MainActivity : Activity() {
                     }
                 }
             } else {
-                appendLog("诊断结束：连接未完成，请把上面完整日志截图或复制发我。")
+                appendLog("诊断结束：连接未完成，请点“日志”查看，或复制发我。")
             }
         }
     }
 
     private fun showMonitorScreen() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
         }
 
+        // 取景框全屏
         val iv = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.BLACK)
         }
-        root.addView(iv, LinearLayout.LayoutParams(
+        root.addView(iv, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            520
+            ViewGroup.LayoutParams.MATCH_PARENT
         ))
 
-        val scroll = ScrollView(this)
+        // 半透明日志浮层
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.argb(190, 0, 0, 0))
+            visibility = View.VISIBLE
+        }
         val tv = TextView(this).apply {
             textSize = 12f
+            setTextColor(Color.WHITE)
             setTextIsSelectable(true)
-            setPadding(20, 20, 20, 20)
+            setPadding(24, 24, 24, 24)
             text = logBuilder.toString()
         }
         scroll.addView(tv)
-        root.addView(scroll, LinearLayout.LayoutParams(
+        val logParams = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            0,
-            1f
-        ))
+            dp(260)
+        ).apply {
+            gravity = Gravity.BOTTOM
+            bottomMargin = dp(64)
+        }
+        root.addView(scroll, logParams)
 
-        val btnRow = LinearLayout(this).apply {
+        // 底部按钮条
+        val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.argb(200, 0, 0, 0))
+            setPadding(8, 6, 8, 6)
         }
 
-        btnRow.addView(Button(this).apply {
+        bottomBar.addView(Button(this).apply {
             text = "拍照存LUT"
             setOnClickListener { capturePhoto() }
         })
 
-        btnRow.addView(Button(this).apply {
+        bottomBar.addView(Button(this).apply {
             text = "加载LUT"
             setOnClickListener { pickLut() }
         })
 
-        btnRow.addView(Button(this).apply {
+        bottomBar.addView(Button(this).apply {
+            text = "日志"
+            setOnClickListener {
+                scroll.visibility = if (scroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            }
+        })
+
+        bottomBar.addView(Button(this).apply {
             text = "复制日志"
             setOnClickListener {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -195,18 +223,22 @@ class MainActivity : Activity() {
             }
         })
 
-        btnRow.addView(Button(this).apply {
+        bottomBar.addView(Button(this).apply {
             text = "返回"
             setOnClickListener { showConnectScreen() }
         })
 
-        root.addView(btnRow, LinearLayout.LayoutParams(
+        val barParams = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
+        ).apply {
+            gravity = Gravity.BOTTOM
+        }
+        root.addView(bottomBar, barParams)
 
         imageView = iv
         logView = tv
+        logScroll = scroll
         setContentView(root)
     }
 
@@ -229,7 +261,10 @@ class MainActivity : Activity() {
                     if (lut != null) {
                         currentLut = lut
                         appendLog("LUT 已加载：${uri.lastPathSegment}")
-                        Toast.makeText(this, "LUT 已加载，预览和拍照都会套用", Toast.LENGTH_LONG).show()
+                        currentPreview?.let {
+                            imageView?.setImageBitmap(applyLut(it, currentLut))
+                        }
+                        Toast.makeText(this, "LUT 已加载", Toast.LENGTH_SHORT).show()
                     } else {
                         Toast.makeText(this, "不是有效的 .cube LUT", Toast.LENGTH_LONG).show()
                     }
@@ -262,7 +297,7 @@ class MainActivity : Activity() {
                 if (finalBmp == null) {
                     val fallback = currentPreview
                     if (fallback != null) {
-                        appendLog("未取到相机原图，使用当前预览帧保存（分辨率较低）")
+                        appendLog("未取到相机原图，使用当前取景帧保存")
                         finalBmp = applyLut(fallback, currentLut)
                     }
                 }
