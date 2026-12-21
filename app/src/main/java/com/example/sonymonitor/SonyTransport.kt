@@ -14,6 +14,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.SecureRandom
@@ -24,7 +25,7 @@ private fun InputStream.readFully(buf: ByteArray) {
     var off = 0
     while (off < buf.size) {
         val n = read(buf, off, buf.size - off)
-        if (n < 0) throw EOFException("连接已断开")
+        if (n < 0) throw EOFException("相机断开了连接")
         off += n
     }
 }
@@ -57,47 +58,55 @@ class SonyTransport {
     }
 
     suspend fun connect(host: String, port: Int) = withContext(Dispatchers.IO) {
-        log("连接 $host:$port ...")
+        log("TCP 连接 $host:$port ...")
         val cs = Socket().apply {
+            soTimeout = 5000 // 关键：读数据最多等 5 秒
             connect(InetSocketAddress(host, port), 5000)
             tcpNoDelay = true
         }
         cmdSocket = cs
+        log("TCP 已连接，发送 Init_Command...")
 
         val guid = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val name = "SonyMonitor"
         val nameUtf16 = name.toByteArray(Charsets.UTF_16LE)
-        val reqLen = 4 + 4 + 16 + 1 + nameUtf16.size + 4
+
+        // 标准 PTP/IP Init_Command_Request：
+        // len(4) + type(4) + guid(16) + nameLen(1) + nameUtf16 + null(2) + version(4)
+        val reqLen = 4 + 4 + 16 + 1 + nameUtf16.size + 2 + 4
         val b = ByteBuffer.allocate(reqLen).order(LE)
         b.putInt(reqLen)
-        b.putInt(1) // Init_Command_Request
+        b.putInt(1)
         b.put(guid)
         b.put(name.length.toByte())
         b.put(nameUtf16)
+        b.putShort(0)
         b.putInt(0x00010000)
+
         cs.getOutputStream().write(b.array())
         cs.getOutputStream().flush()
 
-        val ack = ByteBuffer.wrap(readPacket(cs.getInputStream())).order(LE)
+        val ackRaw = readPacket(cs.getInputStream())
+        val ack = ByteBuffer.wrap(ackRaw).order(LE)
         val ackType = ack.int
         if (ackType != 2) throw IOException("Init_Ack 类型不对: $ackType")
         connectionNumber = ack.int
-        ack.position(ack.position() + 16)
-        val nLen = ack.get().toInt() and 0xFF
-        ack.position(ack.position() + nLen)
         log("Init_Ack 成功 conn=$connectionNumber")
 
+        log("建立事件通道...")
         val es = Socket().apply {
+            soTimeout = 5000
             connect(InetSocketAddress(host, port), 5000)
             tcpNoDelay = true
         }
         val eb = ByteBuffer.allocate(12).order(LE)
         eb.putInt(12)
-        eb.putInt(3) // Init_Event_Request
+        eb.putInt(3)
         eb.putInt(connectionNumber)
         es.getOutputStream().write(eb.array())
         es.getOutputStream().flush()
-        val evtAck = ByteBuffer.wrap(readPacket(es.getInputStream())).order(LE).int
+        val evtAckRaw = readPacket(es.getInputStream())
+        val evtAck = ByteBuffer.wrap(evtAckRaw).order(LE).int
         if (evtAck != 4) throw IOException("Event_Ack 类型不对: $evtAck")
         evtSocket = es
         log("事件通道已建立")
@@ -112,9 +121,8 @@ class SonyTransport {
         val info = sendCommand(0x1001, dataPhaseInfo = 2)
         log("GetDeviceInfo resp=0x${info.code.toString(16)}, 数据=${info.data?.size ?: 0}")
 
-        // 尝试启动实时取景（不同固件返回可能不同）
         val lvStart = sendCommand(0x9205, intArrayOf(0x00000008, 0))
-        log("StartLiveView(尝试) resp=0x${lvStart.code.toString(16)}")
+        log("StartLiveView resp=0x${lvStart.code.toString(16)}")
 
         running = true
         log("PTP/IP 就绪，开始取流")
@@ -122,11 +130,19 @@ class SonyTransport {
 
     private fun readPacket(input: InputStream): ByteArray {
         val lenBuf = ByteArray(4)
-        input.readFully(lenBuf)
+        try {
+            input.readFully(lenBuf)
+        } catch (e: SocketTimeoutException) {
+            throw IOException("等待相机回复超时（5秒），相机没回 PTP/IP 数据")
+        }
         val len = ByteBuffer.wrap(lenBuf).order(LE).int
         if (len < 8) throw IOException("非法包长 $len")
         val body = ByteArray(len - 4)
-        input.readFully(body)
+        try {
+            input.readFully(body)
+        } catch (e: SocketTimeoutException) {
+            throw IOException("读取相机数据超时")
+        }
         return body
     }
 
@@ -140,7 +156,7 @@ class SonyTransport {
         val len = 4 + 4 + 4 + 2 + 4 + params.size * 4
         val b = ByteBuffer.allocate(len).order(LE)
         b.putInt(len)
-        b.putInt(6) // Command Request
+        b.putInt(6)
         b.putInt(dataPhaseInfo)
         b.putShort(opcode.toShort())
         b.putInt(tid)
@@ -218,7 +234,9 @@ class SonyTransport {
 
     suspend fun disconnect() = withContext(Dispatchers.IO) {
         running = false
-        try { if (cmdSocket != null) sendCommand(0x9205, intArrayOf(0x00000009, 0)) } catch (_: Exception) {}
+        try {
+            if (cmdSocket != null) sendCommand(0x9205, intArrayOf(0x00000009, 0))
+        } catch (_: Exception) {}
         try { cmdSocket?.close() } catch (_: Exception) {}
         try { evtSocket?.close() } catch (_: Exception) {}
         cmdSocket = null
