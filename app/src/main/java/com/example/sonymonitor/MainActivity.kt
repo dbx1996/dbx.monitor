@@ -31,6 +31,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -432,11 +433,11 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.rgb(16, 16, 16))
             setPadding(dp(4), dp(6), dp(4), dp(6))
             gravity = Gravity.CENTER_HORIZONTAL
-            layoutParams = if (landscape) {
-                LinearLayout.LayoutParams(dp(104), ViewGroup.LayoutParams.MATCH_PARENT)
-            } else {
-                LinearLayout.LayoutParams(dp(120), dp(106))
-            }
+        }
+        rightPanel.layoutParams = if (landscape) {
+            LinearLayout.LayoutParams(dp(104), ViewGroup.LayoutParams.MATCH_PARENT)
+        } else {
+            LinearLayout.LayoutParams(dp(120), dp(106))
         }
 
         val progress = ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
