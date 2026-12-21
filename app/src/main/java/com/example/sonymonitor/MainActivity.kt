@@ -72,6 +72,7 @@ class MainActivity : Activity() {
 
     private var importStatusText: TextView? = null
     private var importProgress: ProgressBar? = null
+    private var exposureText: TextView? = null
 
     private val logBuilder = StringBuilder()
     private val logLock = Any()
@@ -90,6 +91,9 @@ class MainActivity : Activity() {
 
     @Volatile
     private var isMonitorActive: Boolean = false
+
+    @Volatile
+    private var latestExposure: ExposureInfo = ExposureInfo()
 
     private val lutCache = ConcurrentHashMap<String, CubeLut>()
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -153,6 +157,17 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun formatExposure(info: ExposureInfo): String {
+        return "${info.shutter}  ${info.aperture}\n${info.iso}"
+    }
+
+    private fun updateExposureUI(info: ExposureInfo) {
+        latestExposure = info
+        runOnUiThread {
+            exposureText?.text = formatExposure(info)
+        }
+    }
+
     private fun copyLogToClipboard() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val text = synchronized(logLock) { logBuilder.toString() }
@@ -191,6 +206,7 @@ class MainActivity : Activity() {
         lutListContainer = null
         importStatusText = null
         importProgress = null
+        exposureText = null
         rawUnrotated = null
 
         val root = ScrollView(this)
@@ -221,7 +237,7 @@ class MainActivity : Activity() {
         ll.addView(etPort)
 
         ll.addView(TextView(this).apply {
-            text = "自动导入JPG原图：相机插SD卡；网络→电脑遥控功能→静像保存目的地 设为“存储卡”或“电脑+存储卡”；拍摄格式含JPG/RAW+JPG。进入监看后，相机按快门会自动拉取并套当前LUT存相册。"
+            text = "自动导入JPG原图：相机插SD卡；网络→电脑遥控功能→静像保存目的地 设为“存储卡”或“电脑+存储卡”；拍摄格式含JPG/RAW+JPG。进入监看后，右侧会显示快门/光圈/ISO。"
             textSize = 12f
             setPadding(0, dp(10), 0, dp(10))
         })
@@ -312,6 +328,7 @@ class MainActivity : Activity() {
         job?.cancel()
         renderJob?.cancel()
         rawUnrotated = null
+        latestExposure = ExposureInfo()
 
         showMonitorScreen()
         setImportStatus("正在连接...", true)
@@ -322,6 +339,7 @@ class MainActivity : Activity() {
             transport = t
             t.onLog = { msg -> appendLog(msg) }
             t.onPhotoDownloaded = { jpeg -> importPhotoSilently(jpeg) }
+            t.onExposureChanged = { info -> updateExposureUI(info) }
             t.onStorageUnavailable = {
                 runOnUiThread {
                     setImportStatus("改由事件导入中...", false)
@@ -375,6 +393,7 @@ class MainActivity : Activity() {
 
     private fun buildMonitorView() {
         val landscape = isLandscape()
+        val bottomHeight = if (landscape) 0 else dp(132)
 
         val root = LinearLayout(this).apply {
             orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
@@ -414,7 +433,7 @@ class MainActivity : Activity() {
             layoutParams = if (landscape) {
                 LinearLayout.LayoutParams(dp(96), ViewGroup.LayoutParams.MATCH_PARENT)
             } else {
-                LinearLayout.LayoutParams(0, dp(106), 1f)
+                LinearLayout.LayoutParams(0, bottomHeight, 1f)
             }
         }
         val lutScroll = ScrollView(this)
@@ -427,17 +446,18 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
 
-        // 右侧控制区：进度/状态 + 返回 + 直方图
+        // 右侧控制区：进度/状态 + 快门光圈ISO + 返回 + 直方图
+        val rightPanelWidth = if (landscape) dp(112) else dp(132)
         val rightPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.rgb(16, 16, 16))
-            setPadding(dp(4), dp(6), dp(4), dp(6))
+            setPadding(dp(4), dp(4), dp(4), dp(4))
             gravity = Gravity.CENTER_HORIZONTAL
         }
         rightPanel.layoutParams = if (landscape) {
-            LinearLayout.LayoutParams(dp(104), ViewGroup.LayoutParams.MATCH_PARENT)
+            LinearLayout.LayoutParams(rightPanelWidth, ViewGroup.LayoutParams.MATCH_PARENT)
         } else {
-            LinearLayout.LayoutParams(dp(120), dp(106))
+            LinearLayout.LayoutParams(rightPanelWidth, bottomHeight)
         }
 
         val progress = ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
@@ -458,18 +478,32 @@ class MainActivity : Activity() {
         rightPanel.addView(status, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(4) })
+        ).apply { bottomMargin = dp(2) })
+
+        // 快门 光圈 ISO 显示
+        val expView = TextView(this).apply {
+            text = formatExposure(latestExposure)
+            textSize = 9f
+            setTextColor(Color.rgb(255, 210, 80))
+            gravity = Gravity.CENTER
+            maxLines = 2
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+        }
+        rightPanel.addView(expView, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(30)
+        ).apply { bottomMargin = dp(2) })
 
         val btnBack = makeDarkButton("返回") { showConnectScreen() }
         rightPanel.addView(btnBack, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(36)
-        ).apply { bottomMargin = dp(4) })
+            dp(30)
+        ).apply { bottomMargin = dp(3) })
 
         val hv = HistogramView(this).apply {
             setBackgroundColor(Color.rgb(10, 10, 10))
         }
-        val histH = if (landscape) dp(64) else dp(40)
+        val histH = if (landscape) dp(68) else dp(36)
         rightPanel.addView(hv, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             histH
@@ -485,10 +519,10 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(106)
+                    bottomHeight
                 )
             }
-            lutPanel.layoutParams = LinearLayout.LayoutParams(0, dp(106), 1f)
+            lutPanel.layoutParams = LinearLayout.LayoutParams(0, bottomHeight, 1f)
             bottomRow.addView(lutPanel)
             bottomRow.addView(rightPanel)
             root.addView(bottomRow)
@@ -499,12 +533,14 @@ class MainActivity : Activity() {
         lutListContainer = lutList
         importStatusText = status
         importProgress = progress
+        exposureText = expView
         logTextConnect = null
         logScrollConnect = null
         lutInfoText = null
         setContentView(root)
 
         refreshMonitorLutList()
+        expView.text = formatExposure(latestExposure)
     }
 
     private fun refreshMonitorLutList() {
@@ -1062,3 +1098,4 @@ class HistogramView(context: Context) : View(context) {
         canvas.drawPath(path, fillPaint)
     }
 }
+       
