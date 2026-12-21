@@ -15,6 +15,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.SecureRandom
@@ -67,7 +68,7 @@ class SonyTransport(private val context: Context? = null) {
 
     private fun openCmdSocket(host: String, port: Int): Socket {
         val cs = Socket()
-        cs.soTimeout = 8000
+        cs.soTimeout = 10000
         cs.tcpNoDelay = true
         cs.connect(InetSocketAddress(host, port), 5000)
         return cs
@@ -98,12 +99,13 @@ class SonyTransport(private val context: Context? = null) {
             var cs: Socket? = null
             var ok = false
             var lastErr = ""
+            val maxRetries = 10
 
-            for (attempt in 1..3) {
+            for (attempt in 1..maxRetries) {
                 try {
                     val s = openCmdSocket(host, port)
                     cs = s
-                    log("发送 PTP/IP Init_Command (第 $attempt 次)...")
+                    log("发送 PTP/IP Init_Command (第 $attempt/$maxRetries 次)...")
                     sendInitCommand(s)
 
                     val ackRaw = readPacket(s.getInputStream())
@@ -115,19 +117,25 @@ class SonyTransport(private val context: Context? = null) {
                         log("Init_Ack 成功 conn=$connectionNumber")
                         ok = true
                         break
-                    } else {
-                        lastErr = "Init_Ack 返回类型 $ackType"
-                        log("$lastErr，关闭重连...")
+                    } else if (ackType == 5) {
+                        lastErr = "相机忙（Type 5），等待释放..."
+                        log("第 $attempt 次收到 Type 5，等待 1.5 秒重试...")
                         try { s.close() } catch (_: Throwable) {}
                         cs = null
-                        delay(1200)
+                        delay(1500)
+                    } else {
+                        lastErr = "Init_Ack 返回类型 $ackType"
+                        log("$lastErr，关闭重试...")
+                        try { s.close() } catch (_: Throwable) {}
+                        cs = null
+                        delay(1500)
                     }
                 } catch (e: Throwable) {
                     lastErr = err(e)
-                    log("第 $attempt 次失败: $lastErr")
+                    log("第 $attempt 次异常: $lastErr")
                     try { cs?.close() } catch (_: Throwable) {}
                     cs = null
-                    delay(1200)
+                    delay(1500)
                 }
             }
 
@@ -159,17 +167,9 @@ class SonyTransport(private val context: Context? = null) {
             val info = sendCommand(0x1001, intArrayOf(), 2)
             log("GetDeviceInfo code=0x${info.code.toString(16)}, size=${info.data?.size ?: 0}")
 
-            val sdio = sendCommand(0x9201, intArrayOf(1), 0)
-            log("SDIO_Connect code=0x${sdio.code.toString(16)}")
-
-            val ext = sendCommand(0x9202, intArrayOf(), 2)
-            log("GetExtDeviceInfo code=0x${ext.code.toString(16)}, size=${ext.data?.size ?: 0}")
-
+            // 索尼启动实时取景的前置指令
             val ctrl = sendCommand(0x9205, intArrayOf(0x00000008, 0), 0)
             log("SetControl(0x9205) code=0x${ctrl.code.toString(16)}")
-
-            val prop = sendCommand(0x9209, intArrayOf(), 2)
-            log("GetAllDevicePropData code=0x${prop.code.toString(16)}, size=${prop.data?.size ?: 0}")
 
             running = true
             log("初始化完成，开始实时取景")
