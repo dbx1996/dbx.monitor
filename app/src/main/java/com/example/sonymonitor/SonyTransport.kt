@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
@@ -109,17 +110,16 @@ class SonyTransport(private val context: Context? = null) {
         val prop = sendCommand(0x9209, intArrayOf(), 2)
         log("GetAllDevicePropData code=0x${prop.code.toString(16)}, size=${prop.data?.size ?: 0}")
 
-        log("读取实时取景状态 0xD221...")
-        for (i in 1..10) {
-            val r = sendCommand(0x9204, intArrayOf(0xD221), 2)
-            log("  第${i}次 code=0x${r.code.toString(16)}, size=${r.data?.size ?: 0}")
-            if (r.code == 0x2001 && r.data != null && r.data.isNotEmpty()) {
-                val st = r.data[0].toInt() and 0xFF
-                log("  0xD221 状态=$st")
-                break
-            }
-            delay(300)
+        // 读取实时取景状态属性 0xD221（正确用 0x1015）
+        val lvStatus = sendCommand(0x1015, intArrayOf(0xD221), 2)
+        log("读 0xD221 code=0x${lvStatus.code.toString(16)}, size=${lvStatus.data?.size ?: 0}")
+        if (lvStatus.code == 0x2001 && lvStatus.data != null && lvStatus.data.isNotEmpty()) {
+            log("  0xD221 原始头=${hexHead(lvStatus.data, 8)}")
         }
+
+        // 尝试启动/唤醒实时取景（不同固件参数可能不同，失败不致命）
+        val ctrl = sendCommand(0x9205, intArrayOf(0x00000008), 0)
+        log("SetControl(0x9205,[0x08]) code=0x${ctrl.code.toString(16)}")
 
         log("试取首帧 GetObject(0xFFFFC002)...")
         val testFrame = sendCommand(0x1009, intArrayOf(0xFFFFC002.toInt()), 2)
@@ -128,6 +128,16 @@ class SonyTransport(private val context: Context? = null) {
         running = true
         log("=== 连接完成，开始实时取景 ===")
         return@withContext true
+    }
+
+    private fun hexHead(data: ByteArray, n: Int): String {
+        val count = minOf(data.size, n)
+        val sb = StringBuilder()
+        for (i in 0 until count) {
+            sb.append(String.format("%02X", data[i].toInt() and 0xFF))
+            if (i < count - 1) sb.append(' ')
+        }
+        return sb.toString()
     }
 
     private suspend fun openInitSocket(): Boolean = withContext(Dispatchers.IO) {
@@ -225,21 +235,31 @@ class SonyTransport(private val context: Context? = null) {
                 s.getOutputStream().flush()
 
                 if (dataOut != null && dataOut.isNotEmpty()) {
+                    val out = ByteArrayOutputStream()
+                    val startLen = 4 + 4 + 4 + 8
+                    val sb = ByteBuffer.allocate(startLen).order(ByteOrder.LITTLE_ENDIAN)
+                    sb.putInt(startLen)
+                    sb.putInt(9)
+                    sb.putInt(tid)
+                    sb.putLong(dataOut.size.toLong())
+                    out.write(sb.array())
+
                     val dataLen = 4 + 4 + 4 + dataOut.size
                     val db = ByteBuffer.allocate(dataLen).order(ByteOrder.LITTLE_ENDIAN)
                     db.putInt(dataLen)
                     db.putInt(10)
                     db.putInt(tid)
                     db.put(dataOut)
-                    s.getOutputStream().write(db.array())
-                    s.getOutputStream().flush()
+                    out.write(db.array())
 
                     val endLen = 4 + 4 + 4
                     val eb = ByteBuffer.allocate(endLen).order(ByteOrder.LITTLE_ENDIAN)
                     eb.putInt(endLen)
                     eb.putInt(12)
                     eb.putInt(tid)
-                    s.getOutputStream().write(eb.array())
+                    out.write(eb.array())
+
+                    s.getOutputStream().write(out.toByteArray())
                     s.getOutputStream().flush()
                 }
 
@@ -287,36 +307,53 @@ class SonyTransport(private val context: Context? = null) {
     }
 
     fun liveViewFrames(): Flow<ByteArray> = flow {
+        var failCount = 0
+        var loggedWaiting = false
+
         while (running) {
-            try {
-                val frameResp = sendCommand(0x1009, intArrayOf(0xFFFFC002.toInt()), 2)
-                if (frameResp.code == 0x2001 && frameResp.data != null) {
-                    val jpeg = extractJpeg(frameResp.data)
-                    if (jpeg != null) {
-                        emit(jpeg)
-                    } else {
-                        log("取到数据但没JPEG头 size=${frameResp.data.size}")
-                    }
+            val frameResp = sendCommand(0x1009, intArrayOf(0xFFFFC002.toInt()), 2)
+            if (frameResp.code == 0x2001 && frameResp.data != null) {
+                val jpeg = extractJpeg(frameResp.data)
+                if (jpeg != null) {
+                    failCount = 0
+                    loggedWaiting = false
+                    emit(jpeg)
+                    delay(80)
+                    continue
                 } else {
-                    log("取帧失败 code=0x${frameResp.code.toString(16)}")
+                    failCount++
                 }
-            } catch (e: Throwable) {
-                log("取景异常: ${e.message}")
+            } else if (frameResp.code == 0x200f) {
+                failCount++
+                if (!loggedWaiting) {
+                    log("取景等待新帧(0x200f)，自动重试中...")
+                    loggedWaiting = true
+                }
+            } else {
+                failCount++
+                if (!loggedWaiting) {
+                    log("取帧异常 code=0x${frameResp.code.toString(16)}，自动重试中...")
+                    loggedWaiting = true
+                }
             }
-            delay(120)
+
+            if (failCount % 10 == 0) {
+                // 轻量刷新属性，保持会话活跃
+                sendCommand(0x9209, intArrayOf(), 2)
+            }
+            delay(300)
         }
     }.flowOn(Dispatchers.IO)
 
     suspend fun captureAndDownload(): ByteArray? = withContext(Dispatchers.IO) {
         try {
-            log("发送快门按下...")
+            log("发送快门...")
             val press = sendCommand(0x9207, intArrayOf(0xD2C2, 2), 0)
-            log("  按下 code=0x${press.code.toString(16)}")
-            delay(100)
+            log("  快门按下 code=0x${press.code.toString(16)}")
+            delay(120)
 
-            log("发送快门释放...")
             val release = sendCommand(0x9207, intArrayOf(0xD2C2, 1), 0)
-            log("  释放 code=0x${release.code.toString(16)}")
+            log("  快门释放 code=0x${release.code.toString(16)}")
 
             delay(2000)
 
