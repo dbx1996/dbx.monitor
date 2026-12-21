@@ -31,7 +31,6 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -97,7 +96,7 @@ class MainActivity : Activity() {
 
     private val prefs by lazy { getSharedPreferences("sony_monitor_ui", Context.MODE_PRIVATE) }
     private val lutDir: File by lazy { File(filesDir, "luts").apply { mkdirs() } }
-    private val logFile: File by lazy { File(filesDir, "sony_monitor.log") }
+    private val logFile: File by lazy { File(filesDir, "dbx_monitor.log") }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -156,7 +155,7 @@ class MainActivity : Activity() {
     private fun copyLogToClipboard() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val text = synchronized(logLock) { logBuilder.toString() }
-        cm.setPrimaryClip(ClipData.newPlainText("SonyMonitorLog", text))
+        cm.setPrimaryClip(ClipData.newPlainText("DBXMonitorLog", text))
         Toast.makeText(this, "日志已复制", Toast.LENGTH_SHORT).show()
     }
 
@@ -201,7 +200,7 @@ class MainActivity : Activity() {
         root.addView(ll)
 
         ll.addView(TextView(this).apply {
-            text = "索尼 A7CR 监视器"
+            text = "DBX监视器"
             textSize = 22f
         })
 
@@ -221,7 +220,7 @@ class MainActivity : Activity() {
         ll.addView(etPort)
 
         ll.addView(TextView(this).apply {
-            text = "自动导入JPG原图要求：相机插SD卡；网络→电脑遥控功能→静像保存目的地 设为“存储卡”或“电脑+存储卡”；拍摄格式含JPG。若保存目的地是“仅电脑”或没插卡，会报0x2013。"
+            text = "自动导入JPG原图：相机插SD卡；网络→电脑遥控功能→静像保存目的地 设为“存储卡”或“电脑+存储卡”；拍摄格式含JPG/RAW+JPG。进入监看后，相机按快门会自动拉取并套当前LUT存相册。"
             textSize = 12f
             setPadding(0, dp(10), 0, dp(10))
         })
@@ -324,12 +323,7 @@ class MainActivity : Activity() {
             t.onPhotoDownloaded = { jpeg -> importPhotoSilently(jpeg) }
             t.onStorageUnavailable = {
                 runOnUiThread {
-                    setImportStatus("存储不可用: 检查SD卡/保存目的地", false)
-                    Toast.makeText(
-                        this@MainActivity,
-                        "相机未返回照片列表(0x2013)。插SD卡，并把 网络→电脑遥控功能→静像保存目的地 设为 存储卡/电脑+存储卡。",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    setImportStatus("改由事件导入中...", false)
                 }
             }
 
@@ -386,7 +380,6 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.BLACK)
         }
 
-        // 取景框容器：独立区域，没有任何控件覆盖
         val previewContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             layoutParams = if (landscape) {
@@ -413,7 +406,6 @@ class MainActivity : Activity() {
         ))
 
         // 左侧 LUT 列表
-        val lutPanelWidth = if (landscape) dp(96) else ViewGroup.LayoutParams.MATCH_PARENT
         val lutPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.rgb(16, 16, 16))
@@ -495,7 +487,6 @@ class MainActivity : Activity() {
                     dp(106)
                 )
             }
-            // 竖屏时左 LUT 列表占剩余宽度，右侧控制区在右下角
             lutPanel.layoutParams = LinearLayout.LayoutParams(0, dp(106), 1f)
             bottomRow.addView(lutPanel)
             bottomRow.addView(rightPanel)
@@ -659,7 +650,7 @@ class MainActivity : Activity() {
                     var bmp: Bitmap? = try {
                         decodeWithOrientation(jpegBytes, null)
                     } catch (e: Throwable) {
-                        appendLog("原图解碼异常: ${e.message}")
+                        appendLog("原图解码异常: ${e.message}")
                         null
                     }
 
@@ -678,7 +669,7 @@ class MainActivity : Activity() {
                             if (copy != null) work = copy
                         }
                         applyLutInPlace(work, lut)
-                        val ok = saveBitmapToGallery(work, "SonyLUT_${System.currentTimeMillis()}.jpg")
+                        val ok = saveBitmapToGallery(work, "DBXLUT_${System.currentTimeMillis()}.jpg")
                         if (ok) {
                             appendLog("套LUT并保存成功：${work.width}x${work.height}")
                             setImportStatus("导入成功+LUT", false)
@@ -699,13 +690,13 @@ class MainActivity : Activity() {
     }
 
     private fun saveJpegBytesToGallery(bytes: ByteArray): Boolean {
-        val name = "Sony_${System.currentTimeMillis()}.jpg"
+        val name = "DBX_${System.currentTimeMillis()}.jpg"
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, name)
                     put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/SonyMonitor")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/DBXMonitor")
                     put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
                 val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
@@ -718,7 +709,7 @@ class MainActivity : Activity() {
             } else {
                 val dir = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                    "SonyMonitor"
+                    "DBXMonitor"
                 ).apply { mkdirs() }
                 val f = File(dir, name)
                 f.writeBytes(bytes)
@@ -737,7 +728,7 @@ class MainActivity : Activity() {
                 val values = ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, name)
                     put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/SonyMonitor")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/DBXMonitor")
                     put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
                 val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
@@ -752,7 +743,7 @@ class MainActivity : Activity() {
             } else {
                 val dir = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                    "SonyMonitor"
+                    "DBXMonitor"
                 ).apply { mkdirs() }
                 val f = File(dir, name)
                 f.outputStream().use { out ->
@@ -819,7 +810,7 @@ class MainActivity : Activity() {
             ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
             ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
             ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
             ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
             ExifInterface.ORIENTATION_TRANSPOSE -> {
                 matrix.postRotate(90f)
@@ -828,7 +819,7 @@ class MainActivity : Activity() {
             ExifInterface.ORIENTATION_TRANSVERSE -> {
                 matrix.postRotate(270f)
                 matrix.postScale(-1f, 1f)
-            }
+             }
         }
 
         if (!matrix.isIdentity) {
@@ -945,7 +936,7 @@ class MainActivity : Activity() {
                 var index = 2
                 while (File(lutDir, "$candidate.cube").exists()) {
                     candidate = "${base}_$index"
-                      index++
+                    index++
                 }
 
                 File(lutDir, "$candidate.cube").writeText(text)
@@ -956,7 +947,7 @@ class MainActivity : Activity() {
             } catch (e: Throwable) {
                 Toast.makeText(this, "读取 LUT 失败: ${e.message}", Toast.LENGTH_LONG).show()
             }
-        }
+       }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
