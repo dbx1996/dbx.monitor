@@ -92,7 +92,7 @@ class MainActivity : Activity() {
         job = scope.launch {
             try {
                 status.text = "正在连接..."
-                val t = SonyTransport()
+                val t = SonyTransport(applicationContext)
                 transport = t
                 t.onLog = { msg ->
                     runOnUiThread { status.text = "${status.text}\n$msg" }
