@@ -9,7 +9,6 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
@@ -19,11 +18,33 @@ import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.SecureRandom
+import java.util.Locale
 
-data class PtpResp(
-    val code: Int,
+private fun readExact(input: InputStream, buf: ByteArray) {
+    var off = 0
+    while (off < buf.size) {
+        val n = input.read(buf, off, buf.size - off)
+        if (n < 0) throw EOFException("EOF")
+        off += n
+    }
+}
+
+private data class ProbeOutcome(
+    val ok: Boolean,
+    val code: Int = -1,
+    val params: IntArray = IntArray(0),
+    val data: ByteArray? = null,
+    val typeChain: String = "",
+    val error: String? = null,
+    val needsReconnect: Boolean = false
+)
+
+private data class ProbeStep(
+    val label: String,
+    val opcode: Int,
     val params: IntArray,
-    val data: ByteArray?
+    val dpi: Int,
+    val timeoutMs: Int = 2500
 )
 
 class SonyTransport(private val context: Context? = null) {
@@ -38,115 +59,112 @@ class SonyTransport(private val context: Context? = null) {
 
     @Volatile
     private var running = false
+    private var lastHost = ""
+    private var lastPort = 15740
 
     private fun log(msg: String) {
         onLog?.invoke(msg)
     }
 
-    private fun err(e: Throwable): String {
-        return "${e.javaClass.simpleName}: ${e.message ?: e.toString()}"
+    private fun closeSocketsQuietly() {
+        try { cmdSocket?.close() } catch (_: Throwable) {}
+        try { evtSocket?.close() } catch (_: Throwable) {}
+        cmdSocket = null
+        evtSocket = null
     }
 
-    private fun readFully(input: InputStream, buf: ByteArray) {
-        var off = 0
-        while (off < buf.size) {
-            val n = input.read(buf, off, buf.size - off)
-            if (n < 0) throw EOFException("相机断开了连接")
-            off += n
-        }
-    }
-
-    private fun readPacket(input: InputStream): ByteArray {
+    private fun readFrame(input: InputStream): ByteArray {
         val lenBuf = ByteArray(4)
-        readFully(input, lenBuf)
+        readExact(input, lenBuf)
         val len = ByteBuffer.wrap(lenBuf).order(ByteOrder.LITTLE_ENDIAN).getInt()
-        if (len < 8) throw IOException("非法包长 $len")
+        if (len < 8 || len > 20 * 1024 * 1024) throw IOException("非法包长 $len")
         val body = ByteArray(len - 4)
-        readFully(input, body)
+        readExact(input, body)
         return body
     }
 
-    private fun openCmdSocket(host: String, port: Int): Socket {
-        val cs = Socket()
-        cs.soTimeout = 10000
-        cs.tcpNoDelay = true
-        cs.connect(InetSocketAddress(host, port), 5000)
-        return cs
+    private fun hexHead(data: ByteArray?, maxBytes: Int = 16): String {
+        if (data == null || data.isEmpty()) return "-"
+        val n = minOf(data.size, maxBytes)
+        val sb = StringBuilder()
+        for (i in 0 until n) {
+            sb.append(String.format(Locale.US, "%02X", data[i].toInt() and 0xFF))
+            if (i < n - 1) sb.append(' ')
+        }
+        if (data.size > maxBytes) sb.append("...")
+        return sb.toString()
     }
 
-    private fun sendInitCommand(cs: Socket) {
-        val guid = ByteArray(16)
-        SecureRandom().nextBytes(guid)
+    private fun logOutcome(r: ProbeOutcome) {
+        if (r.ok) {
+            val pStr = if (r.params.isEmpty()) "" else " 参数=[${r.params.joinToString(",")}]"
+            log("  返回: 码=0x${r.code.toString(16)} 数据=${r.data?.size ?: 0}B 包链=[${r.typeChain}]$pStr 头=${hexHead(r.data)}")
+        } else {
+            log("  失败: ${r.error ?: "未知"} 包链=[${r.typeChain}]")
+        }
+    }
+
+    private suspend fun openInitSocket(): Boolean = withContext(Dispatchers.IO) {
+        closeSocketsQuietly()
         val nameBytes = "SonyMonitor".toByteArray(Charsets.UTF_16LE)
 
-        val reqLen = 4 + 4 + 16 + nameBytes.size + 2 + 4
-        val b = ByteBuffer.allocate(reqLen).order(ByteOrder.LITTLE_ENDIAN)
-        b.putInt(reqLen)
-        b.putInt(1)
-        b.put(guid)
-        b.put(nameBytes)
-        b.putShort(0)
-        b.putInt(0x00010000)
+        for (attempt in 1..8) {
+            var s: Socket? = null
+            try {
+                log("握手尝试 $attempt/8 ...")
+                s = Socket()
+                s.soTimeout = 4000
+                s.tcpNoDelay = true
+                s.connect(InetSocketAddress(lastHost, lastPort), 4000)
 
-        cs.getOutputStream().write(b.array())
-        cs.getOutputStream().flush()
-    }
+                val guid = ByteArray(16)
+                SecureRandom().nextBytes(guid)
+                val reqLen = 4 + 4 + 16 + nameBytes.size + 2 + 4
+                val b = ByteBuffer.allocate(reqLen).order(ByteOrder.LITTLE_ENDIAN)
+                b.putInt(reqLen)
+                b.putInt(1)
+                b.put(guid)
+                b.put(nameBytes)
+                b.putShort(0)
+                b.putInt(0x00010000)
 
-    suspend fun connect(host: String, port: Int) = withContext(Dispatchers.IO) {
-        try {
-            log("TCP 连接 $host:$port ...")
+                s.getOutputStream().write(b.array())
+                s.getOutputStream().flush()
 
-            var cs: Socket? = null
-            var ok = false
-            var lastErr = ""
-            val maxRetries = 10
-
-            for (attempt in 1..maxRetries) {
-                try {
-                    val s = openCmdSocket(host, port)
-                    cs = s
-                    log("发送 PTP/IP Init_Command (第 $attempt/$maxRetries 次)...")
-                    sendInitCommand(s)
-
-                    val ackRaw = readPacket(s.getInputStream())
-                    val ack = ByteBuffer.wrap(ackRaw).order(ByteOrder.LITTLE_ENDIAN)
-                    val ackType = ack.getInt()
-
-                    if (ackType == 2) {
-                        connectionNumber = ack.getInt()
-                        log("Init_Ack 成功 conn=$connectionNumber")
-                        ok = true
-                        break
-                    } else if (ackType == 5) {
-                        lastErr = "相机忙（Type 5），等待释放..."
-                        log("第 $attempt 次收到 Type 5，等待 1.5 秒重试...")
-                        try { s.close() } catch (_: Throwable) {}
-                        cs = null
-                        delay(1500)
-                    } else {
-                        lastErr = "Init_Ack 返回类型 $ackType"
-                        log("$lastErr，关闭重试...")
-                        try { s.close() } catch (_: Throwable) {}
-                        cs = null
-                        delay(1500)
-                    }
-                } catch (e: Throwable) {
-                    lastErr = err(e)
-                    log("第 $attempt 次异常: $lastErr")
-                    try { cs?.close() } catch (_: Throwable) {}
-                    cs = null
+                val ackBody = readFrame(s.getInputStream())
+                val ab = ByteBuffer.wrap(ackBody).order(ByteOrder.LITTLE_ENDIAN)
+                val ackType = ab.getInt()
+                if (ackType == 2) {
+                    connectionNumber = if (ab.remaining() >= 4) ab.getInt() else 0
+                    cmdSocket = s
+                    log("Init_Ack 成功 Type=2 conn=$connectionNumber")
+                    return@withContext true
+                } else if (ackType == 5) {
+                    log("Init_Ack Type=5（相机忙/旧会话未释放），等2秒重试")
+                    try { s.close() } catch (_: Throwable) {}
+                    delay(2000)
+                } else {
+                    log("Init_Ack 未知类型=$ackType，等1.5秒重试")
+                    try { s.close() } catch (_: Throwable) {}
                     delay(1500)
                 }
+            } catch (e: Throwable) {
+                log("握手异常: ${e.javaClass.simpleName}: ${e.message ?: e.toString()}")
+                try { s?.close() } catch (_: Throwable) {}
+                delay(1500)
             }
+        }
+        false
+    }
 
-            if (!ok || cs == null) {
-                throw IOException("Init_Ack 失败: $lastErr")
-            }
+    private suspend fun openEventChannel(): Boolean = withContext(Dispatchers.IO) {
+        var es: Socket? = null
+        try {
+            es = Socket()
+            es.soTimeout = 4000
+            es.tcpNoDelay = true
+            es.connect(InetSocketAddress(lastHost, lastPort), 4000)
 
-            cmdSocket = cs
-
-            log("建立事件通道...")
-            val es = openCmdSocket(host, port)
             val eb = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
             eb.putInt(12)
             eb.putInt(3)
@@ -154,163 +172,303 @@ class SonyTransport(private val context: Context? = null) {
             es.getOutputStream().write(eb.array())
             es.getOutputStream().flush()
 
-            val evtAckRaw = readPacket(es.getInputStream())
-            val evtAck = ByteBuffer.wrap(evtAckRaw).order(ByteOrder.LITTLE_ENDIAN).getInt()
-            if (evtAck != 4) throw IOException("Event_Ack 类型错误: $evtAck")
-            evtSocket = es
-            log("事件通道已建立")
-
-            val open = sendCommand(0x1002, intArrayOf(1), 0)
-            log("OpenSession code=0x${open.code.toString(16)}")
-            if (open.code != 0x2001) throw IOException("OpenSession 失败: 0x${open.code.toString(16)}")
-
-            val info = sendCommand(0x1001, intArrayOf(), 2)
-            log("GetDeviceInfo code=0x${info.code.toString(16)}, size=${info.data?.size ?: 0}")
-
-            // 索尼启动实时取景的前置指令
-            val ctrl = sendCommand(0x9205, intArrayOf(0x00000008, 0), 0)
-            log("SetControl(0x9205) code=0x${ctrl.code.toString(16)}")
-
-            running = true
-            log("初始化完成，开始实时取景")
+            val body = readFrame(es.getInputStream())
+            val t = ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN).getInt()
+            if (t == 4) {
+                evtSocket = es
+                log("Event_Ack 成功 Type=4")
+                return@withContext true
+            } else {
+                log("Event_Ack 类型异常=$t")
+                try { es.close() } catch (_: Throwable) {}
+                false
+            }
         } catch (e: Throwable) {
-            throw IOException("连接失败 -> ${err(e)}")
+            log("事件通道失败: ${e.javaClass.simpleName}: ${e.message ?: e.toString()}")
+            try { es?.close() } catch (_: Throwable) {}
+            false
         }
     }
 
-    private suspend fun sendCommand(
+    private suspend fun probe(
+        label: String,
         opcode: Int,
         params: IntArray,
-        dataPhaseInfo: Int
-    ): PtpResp = ioMutex.withLock {
-        val s = cmdSocket ?: throw IOException("未连接")
+        dpi: Int,
+        timeoutMs: Int = 2500
+    ): ProbeOutcome = ioMutex.withLock {
+        val s = cmdSocket ?: return@withLock ProbeOutcome(
+            ok = false,
+            error = "cmdSocket 未连接",
+            needsReconnect = true
+        )
+
         val tid = ++transactionId
+        val types = ArrayList<Int>()
+        var dataOut: ByteArray? = null
 
-        val len = 4 + 4 + 4 + 2 + 4 + params.size * 4
-        val b = ByteBuffer.allocate(len).order(ByteOrder.LITTLE_ENDIAN)
-        b.putInt(len)
-        b.putInt(6)
-        b.putInt(dataPhaseInfo)
-        b.putShort(opcode.toShort())
-        b.putInt(tid)
-        for (p in params) b.putInt(p)
+        try {
+            s.soTimeout = timeoutMs
+            val len = 4 + 4 + 4 + 2 + 4 + params.size * 4
+            val b = ByteBuffer.allocate(len).order(ByteOrder.LITTLE_ENDIAN)
+            b.putInt(len)
+            b.putInt(6)
+            b.putInt(dpi)
+            b.putShort(opcode.toShort())
+            b.putInt(tid)
+            for (p in params) b.putInt(p)
 
-        s.getOutputStream().write(b.array())
-        s.getOutputStream().flush()
+            s.getOutputStream().write(b.array())
+            s.getOutputStream().flush()
 
-        val input = s.getInputStream()
-        var pkt = readPacket(input)
-        var rb = ByteBuffer.wrap(pkt).order(ByteOrder.LITTLE_ENDIAN)
-        var type = rb.getInt()
+            val input = s.getInputStream()
+            val start = System.currentTimeMillis()
+            var count = 0
 
-        var data: ByteArray? = null
+            while (count < 50) {
+                count++
+                if (System.currentTimeMillis() - start > timeoutMs + 1500) {
+                    return@withLock ProbeOutcome(
+                        ok = false,
+                        typeChain = types.joinToString(","),
+                        error = "整体超时",
+                        needsReconnect = true
+                    )
+                }
 
-        if (type == 9) {
-            if (rb.remaining() >= 12) {
-                rb.getInt()
-                rb.getLong()
-            }
-            val out = ByteArrayOutputStream()
-            while (true) {
-                val dpkt = readPacket(input)
-                val db = ByteBuffer.wrap(dpkt).order(ByteOrder.LITTLE_ENDIAN)
-                val dtype = db.getInt()
-                if (db.remaining() >= 4) db.getInt()
+                val body = readFrame(input)
+                if (body.size < 4) throw IOException("包体过短 ${body.size}")
+                val bb = ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN)
+                val type = bb.getInt()
+                types.add(type)
 
-                if (dtype == 0x0A) {
-                    if (dpkt.size > 8) out.write(dpkt, 8, dpkt.size - 8)
-                } else if (dtype == 0x0B || dtype == 0x0C) {
-                    if (dpkt.size > 8) out.write(dpkt, 8, dpkt.size - 8)
-                    break
-                } else {
-                    throw IOException("未知数据包类型: $dtype")
+                when (type) {
+                    9 -> {
+                        if (bb.remaining() >= 12) {
+                            bb.getInt()
+                            bb.getLong()
+                        }
+                    }
+                    10, 11, 12 -> {
+                        val offset = if (body.size >= 8) 8 else body.size
+                        if (body.size > offset) {
+                            val chunk = body.copyOfRange(offset, body.size)
+                            dataOut = if (dataOut == null) chunk else dataOut + chunk
+                        }
+                    }
+                    7 -> {
+                        if (bb.remaining() < 6) throw IOException("CmdResponse 过短")
+                        val code = bb.getShort().toInt() and 0xFFFF
+                        if (bb.remaining() >= 4) bb.getInt()
+                        val pList = ArrayList<Int>()
+                        while (bb.remaining() >= 4) pList.add(bb.getInt())
+                        return@withLock ProbeOutcome(
+                            ok = true,
+                            code = code,
+                            params = pList.toIntArray(),
+                            data = dataOut,
+                            typeChain = types.joinToString(",")
+                        )
+                    }
+                    8 -> {
+                        // Event 包，继续读下一个
+                    }
+                    5 -> {
+                        return@withLock ProbeOutcome(
+                            ok = false,
+                            typeChain = types.joinToString(","),
+                            error = "Init_Fail/Type5",
+                            needsReconnect = true
+                        )
+                    }
+                    else -> {
+                        if (types.size > 20) {
+                            return@withLock ProbeOutcome(
+                                ok = false,
+                                typeChain = types.joinToString(","),
+                                error = "未知包类型过多: $type",
+                                needsReconnect = true
+                            )
+                        }
+                    }
                 }
             }
-            data = out.toByteArray()
 
-            pkt = readPacket(input)
-            rb = ByteBuffer.wrap(pkt).order(ByteOrder.LITTLE_ENDIAN)
-            type = rb.getInt()
+            ProbeOutcome(
+                ok = false,
+                typeChain = types.joinToString(","),
+                error = "包数量超限",
+                needsReconnect = true
+            )
+        } catch (e: SocketTimeoutException) {
+            ProbeOutcome(
+                ok = false,
+                typeChain = types.joinToString(","),
+                error = "读超时(${timeoutMs}ms)",
+                needsReconnect = true
+            )
+        } catch (e: Throwable) {
+            ProbeOutcome(
+                ok = false,
+                typeChain = types.joinToString(","),
+                error = "${e.javaClass.simpleName}: ${e.message ?: e.toString()}",
+                needsReconnect = true
+            )
+        }
+    }
+
+    private suspend fun resetSession() {
+        try {
+            if (cmdSocket != null) {
+                probe("CloseSession", 0x1003, IntArray(0), 0, 1200)
+            }
+        } catch (_: Throwable) {}
+        closeSocketsQuietly()
+        delay(1500)
+    }
+
+    suspend fun connectAndDiagnose(host: String, port: Int): Boolean = withContext(Dispatchers.IO) {
+        lastHost = host
+        lastPort = port
+        running = false
+
+        log("=== 全量诊断开始 $host:$port ===")
+
+        if (!openInitSocket()) {
+            log("!! 命令通道握手失败，终止诊断")
+            log("提示：若一直 Type=5，请把相机“电脑遥控”关闭再开，或重启相机")
+            return@withContext false
         }
 
-        if (type != 7) {
-            throw IOException("期望 Command Response(7)，得到 $type")
+        if (!openEventChannel()) {
+            log("警告：事件通道未建立，继续探测命令通道")
         }
 
-        val code = rb.getShort().toInt() and 0xFFFF
-        rb.getInt()
-
-        val list = ArrayList<Int>()
-        while (rb.remaining() >= 4) {
-            list.add(rb.getInt())
+        val open = probe("OpenSession", 0x1002, intArrayOf(1), 0, 3000)
+        logOutcome(open)
+        if (!open.ok || open.code != 0x2001) {
+            log("!! OpenSession 失败，终止诊断")
+            return@withContext false
         }
 
-        PtpResp(code, list.toIntArray(), data)
+        val steps = listOf(
+            ProbeStep("GetDeviceInfo", 0x1001, intArrayOf(), 2),
+            ProbeStep("GetStorageIDs", 0x1004, intArrayOf(), 2),
+            ProbeStep("SDIO_Connect[1]", 0x9201, intArrayOf(1), 0),
+            ProbeStep("SDIO_Connect[1,0,0]", 0x9201, intArrayOf(1, 0, 0), 0),
+            ProbeStep("SDIO_Connect[2,0,0]", 0x9201, intArrayOf(2, 0, 0), 0),
+            ProbeStep("GetExtDeviceInfo[]", 0x9202, intArrayOf(), 2),
+            ProbeStep("GetExtDeviceInfo[0xC8]", 0x9202, intArrayOf(0xC8), 2),
+            ProbeStep("SDIO_Connect[3,0,0]", 0x9201, intArrayOf(3, 0, 0), 0),
+            ProbeStep("GetAllDevicePropData", 0x9209, intArrayOf(), 2),
+            ProbeStep("SetControl[0x08,0]", 0x9205, intArrayOf(0x08, 0), 0),
+            ProbeStep("SetControl[0x08,1]", 0x9205, intArrayOf(0x08, 1), 0),
+            ProbeStep("GetProp 0xD221", 0x1015, intArrayOf(0xD221), 2),
+            ProbeStep("GetProp 0xC002", 0x1015, intArrayOf(0xC002), 2),
+            ProbeStep("GetProp 0xD21B", 0x1015, intArrayOf(0xD21B), 2),
+            ProbeStep("GetProp 0xD236", 0x1015, intArrayOf(0xD236), 2),
+            ProbeStep("GetLiveView 0x9207", 0x9207, intArrayOf(), 2, 4000),
+            ProbeStep("GetObjectHandles", 0x1007, intArrayOf(-1, 0, 0), 2)
+        )
+
+        var index = 1
+        for (step in steps) {
+            log("--- [${index}/${steps.size}] ${step.label} ---")
+            val r = probe(step.label, step.opcode, step.params, step.dpi, step.timeoutMs)
+            logOutcome(r)
+            index++
+
+            if (!r.ok) {
+                log("  异常：${r.error ?: "未知"}，尝试 CloseSession + 重建会话...")
+                resetSession()
+
+                if (!openInitSocket()) {
+                    log("  !! 重建命令通道失败，停止后续探测")
+                    break
+                }
+
+                openEventChannel()
+
+                val reOpen = probe("OpenSession(重建)", 0x1002, intArrayOf(1), 0, 3000)
+                logOutcome(reOpen)
+
+                if (!reOpen.ok || reOpen.code != 0x2001) {
+                    log("  !! 重建会话失败，停止后续探测")
+                    break
+                }
+            }
+
+            delay(150)
+        }
+
+        log("=== 全量诊断结束 ===")
+        running = true
+        return@withContext true
     }
 
     fun liveViewFrames(): Flow<ByteArray> = flow {
         var mode = 0
-        var failCount = 0
+        var fail = 0
+        var logged = false
+
         while (running) {
-            try {
-                val r = when (mode) {
-                    0 -> sendCommand(0x9207, intArrayOf(), 2)
-                    1 -> sendCommand(0x1015, intArrayOf(0xD221), 2)
-                    else -> sendCommand(0x1015, intArrayOf(0xC002), 2)
-                }
-
-                if (r.code == 0x2001 && r.data != null) {
-                    val jpeg = extractJpeg(r.data)
-                    if (jpeg != null) {
-                        failCount = 0
-                        emit(jpeg)
-                    } else {
-                        failCount++
-                    }
-                } else {
-                    failCount++
-                }
-
-                if (failCount >= 5) {
-                    failCount = 0
-                    mode = (mode + 1) % 3
-                    log("切换取景探测模式 -> $mode")
-                }
-            } catch (e: Throwable) {
-                log("取景异常: ${err(e)}")
-                failCount++
-                if (failCount >= 5) {
-                    failCount = 0
-                    mode = (mode + 1) % 3
-                }
-                delay(150)
+            val r = when (mode) {
+                0 -> probe("取景", 0x9207, intArrayOf(), 2, 2500)
+                1 -> probe("取景", 0x1015, intArrayOf(0xD221), 2, 2500)
+                else -> probe("取景", 0x1015, intArrayOf(0xC002), 2, 2500)
             }
-            delay(40)
+
+            if (r.ok && r.code == 0x2001 && r.data != null) {
+                val jpeg = extractJpeg(r.data)
+                if (jpeg != null) {
+                    fail = 0
+                    emit(jpeg)
+                } else {
+                    fail++
+                    if (!logged) {
+                        log("取景模式$mode 数据无JPEG头 size=${r.data.size} 头=${hexHead(r.data)}")
+                        logged = true
+                    }
+                }
+            } else {
+                fail++
+                if (!logged) {
+                    val msg = if (r.ok) "码=0x${r.code.toString(16)}" else (r.error ?: "未知")
+                    log("取景模式$mode 失败: $msg")
+                    logged = true
+                }
+            }
+
+            if (fail >= 4) {
+                fail = 0
+                mode = (mode + 1) % 3
+                logged = false
+                log("切换取景探测模式 -> $mode")
+            }
+
+            delay(50)
         }
     }.flowOn(Dispatchers.IO)
 
     suspend fun captureAndDownload(): ByteArray? = withContext(Dispatchers.IO) {
         try {
-            val shot = sendCommand(0x100E, intArrayOf(0, 0), 0)
-            log("InitiateCapture code=0x${shot.code.toString(16)}")
+            val shot = probe("InitiateCapture", 0x100E, intArrayOf(0, 0), 0, 3000)
+            logOutcome(shot)
             delay(1500)
 
             var jpeg: ByteArray? = null
 
             for (attempt in 1..3) {
-                val handlesResp = sendCommand(
-                    0x1007,
-                    intArrayOf(0xFFFFFFFF.toInt(), 0, 0),
-                    2
-                )
-                log("GetObjectHandles code=0x${handlesResp.code.toString(16)}, size=${handlesResp.data?.size ?: 0}")
+                val handlesResp = probe("GetObjectHandles", 0x1007, intArrayOf(-1, 0, 0), 2, 3000)
+                logOutcome(handlesResp)
 
                 val handles = parseHandles(handlesResp.data)
                 if (handles.isNotEmpty()) {
                     val latest = handles.last()
-                    val obj = sendCommand(0x1009, intArrayOf(latest), 2)
-                    log("GetObject(0x1009) code=0x${obj.code.toString(16)}, size=${obj.data?.size ?: 0}")
-                    if (obj.code == 0x2001 && obj.data != null) {
+                    val obj = probe("GetObject", 0x1009, intArrayOf(latest), 2, 8000)
+                    logOutcome(obj)
+
+                    if (obj.ok && obj.code == 0x2001 && obj.data != null) {
                         val j = extractJpeg(obj.data)
                         if (j != null) {
                             jpeg = j
@@ -323,7 +481,7 @@ class SonyTransport(private val context: Context? = null) {
 
             jpeg
         } catch (e: Throwable) {
-            log("拍照下载异常: ${err(e)}")
+            log("拍照下载异常: ${e.javaClass.simpleName}: ${e.message ?: e.toString()}")
             null
         }
     }
@@ -360,11 +518,10 @@ class SonyTransport(private val context: Context? = null) {
     suspend fun disconnect() = withContext(Dispatchers.IO) {
         running = false
         try {
-            if (cmdSocket != null) sendCommand(0x1003, intArrayOf(), 0)
+            if (cmdSocket != null) {
+                probe("CloseSession", 0x1003, IntArray(0), 0, 1000)
+            }
         } catch (_: Throwable) {}
-        try { cmdSocket?.close() } catch (_: Throwable) {}
-        try { evtSocket?.close() } catch (_: Throwable) {}
-        cmdSocket = null
-        evtSocket = null
+        closeSocketsQuietly()
     }
 }
