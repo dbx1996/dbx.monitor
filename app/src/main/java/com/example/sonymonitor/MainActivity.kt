@@ -819,7 +819,17 @@ class MainActivity : Activity() {
             ExifInterface.ORIENTATION_TRANSVERSE -> {
                 matrix.postRotate(270f)
                 matrix.postScale(-1f, 1f)
-        val h = (bmp.height * maxWidth / bmp.width).coerceAtLeast(1)
+            }
+        }
+
+        if (!matrix.isIdentity) {
+            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+            if (rotated !== bmp) bmp.recycle()
+            bmp = rotated
+        }
+
+        if (maxWidth != null && bmp.width > maxWidth) {
+            val h = (bmp.height * maxWidth / bmp.width).coerceAtLeast(1)
             val scaled = Bitmap.createScaledBitmap(bmp, maxWidth, h, true)
             if (scaled !== bmp) bmp.recycle()
             bmp = scaled
@@ -936,16 +946,6 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "LUT 已保存：$candidate", Toast.LENGTH_SHORT).show()
             } catch (e: Throwable) {
                 Toast.makeText(this, "读取 LUT 失败: ${e.message}", Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        if (isMonitorActive) {
-            previewRotation = if (newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE) 0 else 90
-            buildMonitorView()
-        Toast.makeText(this, "读取 LUT 失败: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
