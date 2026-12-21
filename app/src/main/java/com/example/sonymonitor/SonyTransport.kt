@@ -23,7 +23,6 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.SecureRandom
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 
 private fun readExact(input: InputStream, buf: ByteArray) {
     var off = 0
@@ -145,19 +144,14 @@ class SonyTransport(private val context: Context? = null) {
     private var pendingFirstFrame: ByteArray? = null
 
     private var autoScope: CoroutineScope? = null
-    private val seenHandles = ConcurrentHashMap.newKeySet<Int>()
 
     @Volatile
-    private var baselineHandle = -1
-
-    @Volatile
-    private var initialSyncDone = false
-
-    @Volatile
-    private var storeUnavailableNotified = false
+    private var lastVirtualTriggerTime = 0L
 
     private var eventCountLogged = 0
-    private var pollCounter = 0
+
+    private val virtualPhotoHandle = 0xFFFFC001.toInt()
+    private val liveViewHandle = 0xFFFFC002.toInt()
 
     private fun log(msg: String) {
         onLog?.invoke(msg)
@@ -182,7 +176,7 @@ class SonyTransport(private val context: Context? = null) {
         val lenBuf = ByteArray(4)
         readExact(input, lenBuf)
         val len = ByteBuffer.wrap(lenBuf).order(ByteOrder.LITTLE_ENDIAN).getInt()
-        if (len < 8 || len > 30 * 1024 * 1024) throw IOException("非法包长 $len")
+        if (len < 8 || len > 40 * 1024 * 1024) throw IOException("非法包长 $len")
         val body = ByteArray(len - 4)
         readExact(input, body)
         return body
@@ -194,12 +188,8 @@ class SonyTransport(private val context: Context? = null) {
         running = false
         pauseLiveView = false
         pendingFirstFrame = null
-        baselineHandle = -1
-        initialSyncDone = false
-        storeUnavailableNotified = false
         eventCountLogged = 0
-        pollCounter = 0
-        seenHandles.clear()
+        lastVirtualTriggerTime = 0L
         try { autoScope?.cancel() } catch (_: Throwable) {}
         autoScope = null
         closeSockets()
@@ -240,7 +230,7 @@ class SonyTransport(private val context: Context? = null) {
         log("GetAllDevicePropData code=0x${prop.code.toString(16)}, size=${prop.data?.size ?: 0}")
 
         log("试取首帧 GetObject(0xFFFFC002)...")
-        val testFrame = sendCommand(0x1009, intArrayOf(0xFFFFC002.toInt()), 2)
+        val testFrame = sendCommand(0x1009, intArrayOf(liveViewHandle), 2)
         val firstJpeg = if (testFrame.code == 0x2001 && testFrame.data != null) {
             extractJpeg(testFrame.data)
         } else null
@@ -252,18 +242,7 @@ class SonyTransport(private val context: Context? = null) {
             log("  首帧 code=0x${testFrame.code.toString(16)}, 数据=${testFrame.data?.size ?: 0}")
         }
 
-        // 存储诊断（只读，不改原有流程）
-        val st = sendCommand(0x1004, intArrayOf(), 2, timeoutMs = 3000)
-        if (st.code == 0x2001 && st.data != null) {
-            val ids = parseUint32Array(st.data)
-            log("GetStorageIDs 成功: ${ids.size}个 id=${ids.joinToString(",")}")
-        } else if (st.code == 0x2013) {
-            log("GetStorageIDs=0x2013 StoreNotAvailable: 相机未通过标准存储列表暴露照片，将改走事件/直接句柄")
-            storeUnavailableNotified = true
-            withContext(Dispatchers.Main) { onStorageUnavailable?.invoke() }
-        } else {
-            log("GetStorageIDs code=0x${st.code.toString(16)} data=${st.data?.size ?: 0} 头=${hexHead(st.data)}")
-        }
+        log("PC Remote 模式：不轮询存储列表，改为监听 0xC201 虚拟句柄 0xFFFFC001 自动导入")
 
         running = true
         startBackgroundJobs()
@@ -422,7 +401,7 @@ class SonyTransport(private val context: Context? = null) {
                 continue
             }
 
-            val r = sendCommand(0x1009, intArrayOf(0xFFFFC002.toInt()), 2, timeoutMs = 3000)
+            val r = sendCommand(0x1009, intArrayOf(liveViewHandle), 2, timeoutMs = 3000)
             if (r.code == 0x2001 && r.data != null) {
                 val jpeg = extractJpeg(r.data)
                 if (jpeg != null) {
@@ -445,10 +424,9 @@ class SonyTransport(private val context: Context? = null) {
         val sc = CoroutineScope(Dispatchers.IO + SupervisorJob())
         autoScope = sc
         sc.launch { eventLoop() }
-        sc.launch { pollObjectsLoop() }
     }
 
-    // 关键修正：标准 PTP/IP Event 包 = type(4) + eventCode(2) + transactionId(4) + params(4*n)，没有 ConnectionNumber
+    // 标准 PTP/IP Event 包 = type(4) + eventCode(2) + transactionId(4) + params(4*n)
     private suspend fun eventLoop() {
         val es = evtSocket ?: return
         try { es.soTimeout = 0 } catch (_: Throwable) {}
@@ -463,27 +441,32 @@ class SonyTransport(private val context: Context? = null) {
                     val params = ArrayList<Int>()
                     while (bb.remaining() >= 4) params.add(bb.getInt())
 
-                    if (eventCountLogged < 60) {
+                    // 过滤高频心跳 0xC203，避免刷日志
+                    if (eventCode != 0xC203 && eventCountLogged < 80) {
                         eventCountLogged++
                         log("事件: code=0x${eventCode.toString(16)} tid=$eventTid params=${params.joinToString(",")}")
                     }
 
-                    // ObjectAdded (0x4002) 或带对象句柄的拍照事件
-                    if ((eventCode == 0x4002 || eventCode == 0xC201 || eventCode == 0xC202 || eventCode == 0xC004) && params.isNotEmpty()) {
+                    // 关键：0xC201 是新照片虚拟句柄 0xFFFFC001（-16383）
+                    if (eventCode == 0xC201 && params.isNotEmpty()) {
                         val h = params[0]
-                        if (h > 0 && h != 0xFFFFC002.toInt()) {
-                            if (h > baselineHandle) baselineHandle = h
-                            val sc = autoScope
-                            if (sc != null) sc.launch { handleNewObject(h) }
-                        }
-                    } else if (eventCode == 0xC201 || eventCode == 0xC202 || eventCode == 0xC004) {
-                        // 捕获/传输完成事件，若没带句柄，等一会儿触发一次句柄探测
-                        val sc = autoScope
-                        if (sc != null) {
-                            sc.launch {
-                                delay(300)
-                                probeHandlesAndImportNew()
+                        if (h != liveViewHandle) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastVirtualTriggerTime > 700) {
+                                lastVirtualTriggerTime = now
+                                log("收到拍照事件 0xC201 handle=0x${h.toUInt().toString(16)}，准备下载")
+                                val sc = autoScope
+                                if (sc != null) sc.launch { downloadVirtualPhoto(h) }
                             }
+                        }
+                    } else if (eventCode == 0xC234) {
+                        // 后备：如果 0xC201 没触发或漏了，0xC234 也尝试拉一次虚拟句柄
+                        val now = System.currentTimeMillis()
+                        if (now - lastVirtualTriggerTime > 1500) {
+                            lastVirtualTriggerTime = now
+                            log("收到完成事件 0xC234，尝试下载虚拟句柄 0xFFFFC001")
+                            val sc = autoScope
+                            if (sc != null) sc.launch { delay(300); downloadVirtualPhoto(virtualPhotoHandle) }
                         }
                     }
                 }
@@ -494,163 +477,73 @@ class SonyTransport(private val context: Context? = null) {
         }
     }
 
-    private suspend fun fetchAllHandlesOnce(): Pair<Boolean, List<Int>> {
-        val allHandles = LinkedHashSet<Int>()
-        var anySuccess = false
-
-        val storeResp = sendCommand(0x1004, intArrayOf(), 2, timeoutMs = 3000)
-        if (storeResp.code == 0x2001 && storeResp.data != null) {
-            anySuccess = true
-            val storageIds = parseUint32Array(storeResp.data)
-            for (sid in storageIds) {
-                val hResp = sendCommand(0x1007, intArrayOf(sid, 0, 0), 2, timeoutMs = 3000)
-                if (hResp.code == 0x2001 && hResp.data != null) {
-                    allHandles.addAll(parseUint32Array(hResp.data))
-                }
-            }
-        } else if (storeResp.code == 0x2013) {
-            if (!storeUnavailableNotified) {
-                storeUnavailableNotified = true
-                log("GetStorageIDs=0x2013：尝试固定存储ID/全存储探测")
-                withContext(Dispatchers.Main) { onStorageUnavailable?.invoke() }
-            }
-        }
-
-        // 尝试固定存储ID与全存储
-        val candidateStores = intArrayOf(
-            0xFFFFFFFF.toInt(),
-            0x00000001,
-            0x00010001,
-            0x00010000,
-            0x80000001.toInt()
-        )
-        for (sid in candidateStores) {
-            val hResp = sendCommand(0x1007, intArrayOf(sid, 0, 0), 2, timeoutMs = 2500)
-            if (hResp.code == 0x2001 && hResp.data != null) {
-                anySuccess = true
-                val list = parseUint32Array(hResp.data)
-                if (list.isNotEmpty()) allHandles.addAll(list)
-            }
-        }
-
-        return Pair(anySuccess, allHandles.toList())
-    }
-
-    private suspend fun probeHandlesAndImportNew() {
-        val (ok, handles) = fetchAllHandlesOnce()
-        if (!ok) return
-        val maxH = handles.maxOrNull() ?: 0
-
-        if (!initialSyncDone) {
-            initialSyncDone = true
-            baselineHandle = maxH
-            for (h in handles) seenHandles.add(h)
-            log("照片列表同步：${handles.size}个对象，基线=$maxH")
-            return
-        }
-
-        if (maxH > baselineHandle) baselineHandle = maxH
-        val newOnes = handles.filter { it > 0 && !seenHandles.contains(it) }.sorted()
-        if (newOnes.isNotEmpty()) {
-            log("发现新对象句柄: ${newOnes.joinToString(",")}")
-            val sc = autoScope
-            for (h in newOnes) {
-                if (sc != null) sc.launch { handleNewObject(h) }
-            }
-        }
-    }
-
-    private suspend fun pollObjectsLoop() {
-        while (running) {
-            val (ok, handles) = fetchAllHandlesOnce()
-            pollCounter++
-
-            if (ok) {
-                val maxH = handles.maxOrNull() ?: 0
-
-                if (!initialSyncDone) {
-                    initialSyncDone = true
-                    baselineHandle = maxH
-                    for (h in handles) seenHandles.add(h)
-                    log("照片列表同步完成：${handles.size}个对象，基线=$maxH")
-                } else {
-                    if (maxH > baselineHandle) baselineHandle = maxH
-                    val newOnes = handles.filter { it > 0 && !seenHandles.contains(it) }.sorted()
-                    if (newOnes.isNotEmpty()) {
-                        log("轮询发现新对象: ${newOnes.joinToString(",")}")
-                        val sc = autoScope
-                        for (h in newOnes) {
-                            if (sc != null) sc.launch { handleNewObject(h) }
-                        }
-                    }
-                }
-
-                if (pollCounter % 30 == 0) {
-                    log("照片轮询: ${handles.size}个对象，最大句柄=$maxH")
-                }
-            } else {
-                if (pollCounter % 15 == 0) {
-                    log("照片轮询：标准存储不可用，继续监听事件/重试...")
-                }
-            }
-
-            delay(1000)
-        }
-    }
-
-    private suspend fun downloadObjectByHandle(handle: Int): ByteArray? {
-        // 先尝试标准 GetObject 0x1009
-        val obj = sendCommand(0x1009, intArrayOf(handle), 2, timeoutMs = 60000)
-        log("GetObject(0x1009) handle=$handle code=0x${obj.code.toString(16)} size=${obj.data?.size ?: 0}")
-        if (obj.code == 0x2001 && obj.data != null) {
-            val j = extractJpeg(obj.data)
-            if (j != null && j.size > 10000) return j
-            log("  GetObject 数据非有效JPG size=${j?.size ?: 0} 头=${hexHead(obj.data)}")
-        }
-
-        // 再尝试索尼 GetObject 扩展 0x101B
-        val obj2 = sendCommand(0x101B, intArrayOf(handle, 0, 0xFFFFFFFF.toInt()), 2, timeoutMs = 60000)
-        log("GetObject(0x101B) handle=$handle code=0x${obj2.code.toString(16)} size=${obj2.data?.size ?: 0}")
-        if (obj2.code == 0x2001 && obj2.data != null) {
-            val j = extractJpeg(obj2.data)
-            if (j != null && j.size > 10000) return j
-            log("  0x101B 数据非有效JPG size=${j?.size ?: 0} 头=${hexHead(obj2.data)}")
-        }
-
-        return null
-    }
-
-    private suspend fun handleNewObject(handle: Int) {
-        if (handle <= 0 || handle == 0xFFFFC002.toInt()) return
-        if (!seenHandles.add(handle)) return
-
+    private suspend fun downloadVirtualPhoto(handle: Int) {
         photoLock.withLock {
             pauseLiveView = true
             try {
-                delay(150)
-                val info = sendCommand(0x1008, intArrayOf(handle), 2, timeoutMs = 5000)
-                val objName = parseObjectName(info.data)
-                val jpegKnown = if (info.code == 0x2001) isJpegObjectInfo(info.data) else null
-                log("新对象 handle=$handle info=0x${info.code.toString(16)} name=${objName ?: "?"} jpeg=$jpegKnown")
+                log("开始下载照片 handle=0x${handle.toUInt().toString(16)}")
 
-                if (jpegKnown == false) {
-                    log("跳过非JPG/RAW对象 handle=$handle")
-                    return@withLock
+                // 1. 优先 GetObject(0x1009)
+                var jpeg: ByteArray? = null
+                for (attempt in 1..3) {
+                    val obj = sendCommand(0x1009, intArrayOf(handle), 2, timeoutMs = 60000)
+                    log("GetObject(0x1009) 第${attempt}次 code=0x${obj.code.toString(16)} size=${obj.data?.size ?: 0}")
+                    if (obj.code == 0x2001 && obj.data != null) {
+                        jpeg = extractJpeg(obj.data)
+                        if (jpeg != null && jpeg.size > 5000) break
+                        log("  数据无JPEG头 头=${hexHead(obj.data)}")
+                    }
+                    delay(400)
                 }
 
-                val jpeg = downloadObjectByHandle(handle)
+                // 2. 如果 GetObject 失败，试 GetPartialObject(0x101B) 分块
+                if (jpeg == null) {
+                    log("GetObject 未拿到JPG，尝试 0x101B 分块下载")
+                    jpeg = downloadByPartial(handle)
+                }
+
                 if (jpeg != null) {
-                    log("下载JPG原图成功 handle=$handle JPEG=${jpeg.size}B")
+                    log("下载成功 handle=0x${handle.toUInt().toString(16)} JPEG=${jpeg.size}B")
                     onPhotoDownloaded?.invoke(jpeg)
                 } else {
-                    log("下载原图失败 handle=$handle")
+                    log("下载失败 handle=0x${handle.toUInt().toString(16)}")
                 }
             } catch (e: Throwable) {
-                log("自动导入异常 handle=$handle: ${e.javaClass.simpleName}: ${e.message}")
+                log("下载异常: ${e.javaClass.simpleName}: ${e.message}")
             } finally {
                 pauseLiveView = false
             }
         }
+    }
+
+    private suspend fun downloadByPartial(handle: Int): ByteArray? {
+        val out = ByteArrayOutputStream()
+        var offset = 0
+        val chunk = 2 * 1024 * 1024 // 2MB 分块
+        var totalRead = 0
+        val maxTotal = 80 * 1024 * 1024
+
+        while (totalRead < maxTotal) {
+            val resp = sendCommand(
+                0x101B,
+                intArrayOf(handle, offset, chunk),
+                2,
+                timeoutMs = 30000
+            )
+            if (resp.code != 0x2001 || resp.data == null || resp.data.isEmpty()) {
+                log("0x101B 分块结束/失败 offset=$offset code=0x${resp.code.toString(16)} size=${resp.data?.size ?: 0}")
+                break
+            }
+            out.write(resp.data)
+            offset += resp.data.size
+            totalRead += resp.data.size
+            log("0x101B 已读 ${totalRead}B")
+            if (resp.data.size < chunk) break
+        }
+
+        val all = out.toByteArray()
+        if (all.isEmpty()) return null
+        return extractJpeg(all)
     }
 
     suspend fun disconnect() = withContext(Dispatchers.IO) {
