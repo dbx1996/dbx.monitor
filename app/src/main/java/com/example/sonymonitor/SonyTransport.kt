@@ -24,6 +24,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.SecureRandom
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private fun readExact(input: InputStream, buf: ByteArray) {
     var off = 0
@@ -104,7 +105,6 @@ private fun isJpegObjectInfo(data: ByteArray?): Boolean? {
     }
 }
 
-// PTP ObjectInfo 的 ObjectCompressedSize 在偏移 8（4字节小端）
 private fun parseObjectSize(data: ByteArray?): Int {
     if (data == null || data.size < 12) return -1
     val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
@@ -126,6 +126,12 @@ private fun hexHead(data: ByteArray?, n: Int = 16): String {
 
 private fun hex32(v: Int): String = String.format(Locale.US, "0x%08X", v)
 
+data class ExposureInfo(
+    val shutter: String = "--",
+    val aperture: String = "--",
+    val iso: String = "--"
+)
+
 data class PtpResp(
     val code: Int,
     val params: IntArray,
@@ -137,6 +143,7 @@ class SonyTransport(private val context: Context? = null) {
     var onLog: ((String) -> Unit)? = null
     var onPhotoDownloaded: ((ByteArray) -> Unit)? = null
     var onStorageUnavailable: (() -> Unit)? = null
+    var onExposureChanged: ((ExposureInfo) -> Unit)? = null
 
     private var cmdSocket: Socket? = null
     private var evtSocket: Socket? = null
@@ -160,6 +167,9 @@ class SonyTransport(private val context: Context? = null) {
 
     @Volatile
     private var lastPhotoTriggerTime = 0L
+
+    @Volatile
+    private var lastExposure: ExposureInfo? = null
 
     private var eventCountLogged = 0
 
@@ -205,6 +215,7 @@ class SonyTransport(private val context: Context? = null) {
         pendingFirstFrame = null
         eventCountLogged = 0
         lastPhotoTriggerTime = 0L
+        lastExposure = null
         try { photoTriggerJob?.cancel() } catch (_: Throwable) {}
         photoTriggerJob = null
         try { autoScope?.cancel() } catch (_: Throwable) {}
@@ -258,6 +269,9 @@ class SonyTransport(private val context: Context? = null) {
         } else {
             log("  首帧 code=0x${testFrame.code.toString(16)}, 数据=${testFrame.data?.size ?: 0}")
         }
+
+        // 读取一次初始曝光参数
+        parseAndEmitExposure(prop.data, logOnce = true)
 
         log("PC Remote 模式：等待 0xC234 完成事件后下载 0xFFFFC001")
 
@@ -441,6 +455,131 @@ class SonyTransport(private val context: Context? = null) {
         val sc = CoroutineScope(Dispatchers.IO + SupervisorJob())
         autoScope = sc
         sc.launch { eventLoop() }
+        sc.launch { exposurePollLoop() }
+    }
+
+    private suspend fun exposurePollLoop() {
+        while (running) {
+            try {
+                if (!pauseLiveView) {
+                    val r = sendCommand(0x9209, intArrayOf(), 2, timeoutMs = 2000)
+                    if (r.code == 0x2001 && r.data != null) {
+                        parseAndEmitExposure(r.data, logOnce = false)
+                    }
+                }
+            } catch (_: Throwable) {}
+            delay(1000)
+        }
+    }
+
+    private suspend fun parseAndEmitExposure(data: ByteArray?, logOnce: Boolean) {
+        val info = parseExposure(data)
+        if (info.shutter == "--" && info.aperture == "--" && info.iso == "--") {
+            if (logOnce) log("曝光属性暂未解析到（可能属性码不同）")
+            return
+        }
+        if (info != lastExposure) {
+            lastExposure = info
+            if (logOnce) {
+                log("初始曝光: ${info.shutter} ${info.aperture} ${info.iso}")
+            }
+            withContext(Dispatchers.Main) {
+                onExposureChanged?.invoke(info)
+            }
+        }
+    }
+
+    private fun parseExposure(data: ByteArray?): ExposureInfo {
+        var shutter = "--"
+        var aperture = "--"
+        var iso = "--"
+        if (data == null || data.size < 4) return ExposureInfo(shutter, aperture, iso)
+
+        try {
+            val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+            val count = bb.getInt()
+            if (count <= 0 || count > 500) return ExposureInfo(shutter, aperture, iso)
+
+            var parsed = 0
+            while (parsed < count && bb.remaining() >= 4) {
+                val code = bb.getShort().toInt() and 0xFFFF
+                val size = bb.getShort().toInt() and 0xFFFF
+                if (size < 0 || size > bb.remaining()) break
+                val valBytes = ByteArray(size)
+                bb.get(valBytes)
+                parsed++
+
+                when (code) {
+                    0x5007 -> {
+                        val v = pickInt(valBytes, 10, 2200)
+                        if (v != null) aperture = formatAperture(v)
+                    }
+                    0x500D -> {
+                        val v = pickInt(valBytes, 1, 10_000_000)
+                        if (v != null) shutter = formatShutter(v.toLong())
+                    }
+                    0x500F -> {
+                        val v = pickInt(valBytes, 32, 204800)
+                        if (v != null) iso = "ISO $v"
+                    }
+                    0xD20A -> {
+                        val v = pickInt(valBytes, 1, 10_000_000)
+                        if (shutter == "--" && v != null) shutter = formatShutter(v.toLong())
+                    }
+                    0xD21B -> {
+                        val v = pickInt(valBytes, 32, 204800)
+                        if (iso == "--" && v != null) iso = "ISO $v"
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+
+        return ExposureInfo(shutter, aperture, iso)
+    }
+
+    private fun pickInt(bytes: ByteArray, min: Int, max: Int): Int? {
+        if (bytes.isEmpty()) return null
+        val candidates = ArrayList<Int>()
+        if (bytes.size >= 4) {
+            val u32 = (bytes[0].toInt() and 0xFF) or
+                ((bytes[1].toInt() and 0xFF) shl 8) or
+                ((bytes[2].toInt() and 0xFF) shl 16) or
+                ((bytes[3].toInt() and 0xFF) shl 24)
+            candidates.add(u32)
+        }
+        if (bytes.size >= 2) {
+            val u16_0 = (bytes[0].toInt() and 0xFF) or ((bytes[1].toInt() and 0xFF) shl 8)
+            candidates.add(u16_0)
+        }
+        if (bytes.size >= 4) {
+            val u16_2 = (bytes[2].toInt() and 0xFF) or ((bytes[3].toInt() and 0xFF) shl 8)
+            candidates.add(u16_2)
+        }
+        for (c in candidates) {
+            if (c in min..max) return c
+        }
+        return null
+    }
+
+    private fun formatAperture(v: Int): String {
+        return if (v >= 100) {
+            val f = v / 100.0
+            if (f == f.toInt().toDouble()) "f/${f.toInt()}" else String.format(Locale.US, "f/%.1f", f)
+        } else {
+            val f = v / 10.0
+            if (f == f.toInt().toDouble()) "f/${f.toInt()}" else String.format(Locale.US, "f/%.1f", f)
+        }
+    }
+
+    private fun formatShutter(v: Long): String {
+        if (v <= 0) return "--"
+        return if (v >= 10000) {
+            val s = v / 10000.0
+            if (s == s.toInt().toDouble()) "${s.toInt()}\"" else String.format(Locale.US, "%.1f\"", s)
+        } else {
+            val denom = (10000.0 / v).roundToInt().coerceAtLeast(1)
+            "1/$denom"
+        }
     }
 
     private suspend fun eventLoop() {
@@ -475,6 +614,19 @@ class SonyTransport(private val context: Context? = null) {
                         0xC234 -> {
                             log("收到拍摄完成事件 0xC234，准备下载 0xFFFFC001")
                             schedulePhotoDownload(virtualPhotoHandle, delayMs = 250)
+                        }
+                        0xC223, 0xC206 -> {
+                            // 曝光相关状态变化时，稍后刷新一次
+                            val sc = autoScope
+                            if (sc != null && !pauseLiveView) {
+                                sc.launch {
+                                    delay(150)
+                                    val r = sendCommand(0x9209, intArrayOf(), 2, timeoutMs = 2000)
+                                    if (r.code == 0x2001 && r.data != null) {
+                                        parseAndEmitExposure(r.data, logOnce = false)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -512,7 +664,6 @@ class SonyTransport(private val context: Context? = null) {
                 for (attempt in 1..10) {
                     if (!running) break
 
-                    // 1. 先查 ObjectInfo，确认对象是否就绪以及格式
                     val info = sendCommand(0x1008, intArrayOf(handle), 2, timeoutMs = 3000)
                     lastCode = info.code
                     val name = parseObjectName(info.data)
@@ -528,7 +679,6 @@ class SonyTransport(private val context: Context? = null) {
                         return@withLock
                     }
 
-                    // 2. 尝试 GetObject (0x1009)
                     val obj = sendCommand(0x1009, intArrayOf(handle), 2, timeoutMs = 30000)
                     lastCode = obj.code
                     if (obj.code == 0x2001 && obj.data != null) {
@@ -542,7 +692,6 @@ class SonyTransport(private val context: Context? = null) {
                         log("第${attempt}次 GetObject(0x1009) code=0x${obj.code.toString(16)} data=${obj.data?.size ?: 0}")
                     }
 
-                    // 3. 尝试 GetPartialObject (0x101B) 分块
                     val partial = downloadByPartial(handle, size)
                     if (partial != null) {
                         successJpeg = partial
