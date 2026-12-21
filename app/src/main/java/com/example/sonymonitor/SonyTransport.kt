@@ -65,62 +65,80 @@ class SonyTransport(private val context: Context? = null) {
         return body
     }
 
+    private fun openCmdSocket(host: String, port: Int): Socket {
+        val cs = Socket()
+        cs.soTimeout = 8000
+        cs.tcpNoDelay = true
+        cs.connect(InetSocketAddress(host, port), 5000)
+        return cs
+    }
+
+    private fun sendInitCommand(cs: Socket) {
+        val guid = ByteArray(16)
+        SecureRandom().nextBytes(guid)
+        val nameBytes = "SonyMonitor".toByteArray(Charsets.UTF_16LE)
+
+        val reqLen = 4 + 4 + 16 + nameBytes.size + 2 + 4
+        val b = ByteBuffer.allocate(reqLen).order(ByteOrder.LITTLE_ENDIAN)
+        b.putInt(reqLen)
+        b.putInt(1)
+        b.put(guid)
+        b.put(nameBytes)
+        b.putShort(0)
+        b.putInt(0x00010000)
+
+        cs.getOutputStream().write(b.array())
+        cs.getOutputStream().flush()
+    }
+
     suspend fun connect(host: String, port: Int) = withContext(Dispatchers.IO) {
         try {
             log("TCP 连接 $host:$port ...")
-            val cs = Socket()
-            cs.soTimeout = 8000
-            cs.tcpNoDelay = true
-            cs.connect(InetSocketAddress(host, port), 5000)
-            cmdSocket = cs
 
-            var connectedOk = false
-            var lastType = -1
+            var cs: Socket? = null
+            var ok = false
+            var lastErr = ""
 
             for (attempt in 1..3) {
-                log("发送 PTP/IP Init_Command (第 $attempt 次)...")
-                val guid = ByteArray(16)
-                SecureRandom().nextBytes(guid)
-                val nameBytes = "SonyMonitor".toByteArray(Charsets.UTF_16LE)
+                try {
+                    val s = openCmdSocket(host, port)
+                    cs = s
+                    log("发送 PTP/IP Init_Command (第 $attempt 次)...")
+                    sendInitCommand(s)
 
-                val reqLen = 4 + 4 + 16 + nameBytes.size + 2 + 4
-                val b = ByteBuffer.allocate(reqLen).order(ByteOrder.LITTLE_ENDIAN)
-                b.putInt(reqLen)
-                b.putInt(1)
-                b.put(guid)
-                b.put(nameBytes)
-                b.putShort(0)
-                b.putInt(0x00010000)
+                    val ackRaw = readPacket(s.getInputStream())
+                    val ack = ByteBuffer.wrap(ackRaw).order(ByteOrder.LITTLE_ENDIAN)
+                    val ackType = ack.getInt()
 
-                cs.getOutputStream().write(b.array())
-                cs.getOutputStream().flush()
-
-                val ackRaw = readPacket(cs.getInputStream())
-                val ack = ByteBuffer.wrap(ackRaw).order(ByteOrder.LITTLE_ENDIAN)
-                val ackType = ack.getInt()
-                lastType = ackType
-
-                if (ackType == 2) {
-                    connectionNumber = ack.getInt()
-                    log("Init_Ack 成功 conn=$connectionNumber")
-                    connectedOk = true
-                    break
-                } else {
-                    log("Init_Ack 返回类型 $ackType，等待重试...")
-                    delay(1500)
+                    if (ackType == 2) {
+                        connectionNumber = ack.getInt()
+                        log("Init_Ack 成功 conn=$connectionNumber")
+                        ok = true
+                        break
+                    } else {
+                        lastErr = "Init_Ack 返回类型 $ackType"
+                        log("$lastErr，关闭重连...")
+                        try { s.close() } catch (_: Throwable) {}
+                        cs = null
+                        delay(1200)
+                    }
+                } catch (e: Throwable) {
+                    lastErr = err(e)
+                    log("第 $attempt 次失败: $lastErr")
+                    try { cs?.close() } catch (_: Throwable) {}
+                    cs = null
+                    delay(1200)
                 }
             }
 
-            if (!connectedOk) {
-                throw IOException("Init_Ack 失败，最后类型=$lastType。请重开相机电脑遥控再试")
+            if (!ok || cs == null) {
+                throw IOException("Init_Ack 失败: $lastErr")
             }
 
-            log("建立事件通道...")
-            val es = Socket()
-            es.soTimeout = 8000
-            es.tcpNoDelay = true
-            es.connect(InetSocketAddress(host, port), 5000)
+            cmdSocket = cs
 
+            log("建立事件通道...")
+            val es = openCmdSocket(host, port)
             val eb = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
             eb.putInt(12)
             eb.putInt(3)
@@ -198,9 +216,10 @@ class SonyTransport(private val context: Context? = null) {
                 val db = ByteBuffer.wrap(dpkt).order(ByteOrder.LITTLE_ENDIAN)
                 val dtype = db.getInt()
                 if (db.remaining() >= 4) db.getInt()
+
                 if (dtype == 0x0A) {
                     if (dpkt.size > 8) out.write(dpkt, 8, dpkt.size - 8)
-                } else if (dtype == 0x0B) {
+                } else if (dtype == 0x0B || dtype == 0x0C) {
                     if (dpkt.size > 8) out.write(dpkt, 8, dpkt.size - 8)
                     break
                 } else {
@@ -208,6 +227,7 @@ class SonyTransport(private val context: Context? = null) {
                 }
             }
             data = out.toByteArray()
+
             pkt = readPacket(input)
             rb = ByteBuffer.wrap(pkt).order(ByteOrder.LITTLE_ENDIAN)
             type = rb.getInt()
