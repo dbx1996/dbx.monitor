@@ -141,7 +141,6 @@ class SonyTransport(private val context: Context? = null) {
         } catch (e: Throwable) {
             throw IOException("连接失败 -> ${err(e)}")
         }
-       }
     }
 
     private suspend fun sendCommand(
@@ -329,7 +328,8 @@ class SonyTransport(private val context: Context? = null) {
         }
         return list
     }
-private fun extractJpeg(data: ByteArray): ByteArray? {
+
+    private fun extractJpeg(data: ByteArray): ByteArray? {
         var start = -1
         var end = -1
         for (i in 0 until data.size - 1) {
