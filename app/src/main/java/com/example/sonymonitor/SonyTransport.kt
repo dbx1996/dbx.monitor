@@ -37,13 +37,17 @@ private fun readExact(input: InputStream, buf: ByteArray) {
 private fun parseUint32Array(data: ByteArray?): List<Int> {
     if (data == null || data.size < 4) return emptyList()
     val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
-    val count = buf.getInt()
-    val list = ArrayList<Int>()
-    if (count in 1..2000 && buf.remaining() >= count * 4) {
-        repeat(count) { list.add(buf.getInt()) }
-    } else {
-        while (buf.remaining() >= 4) list.add(buf.getInt())
+    if (buf.remaining() >= 4) {
+        val count = buf.getInt()
+        if (count in 1..5000 && buf.remaining() >= count * 4) {
+            val list = ArrayList<Int>(count)
+            repeat(count) { list.add(buf.getInt()) }
+            return list
+        }
     }
+    val raw = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+    val list = ArrayList<Int>()
+    while (raw.remaining() >= 4) list.add(raw.getInt())
     return list
 }
 
@@ -178,7 +182,7 @@ class SonyTransport(private val context: Context? = null) {
         val lenBuf = ByteArray(4)
         readExact(input, lenBuf)
         val len = ByteBuffer.wrap(lenBuf).order(ByteOrder.LITTLE_ENDIAN).getInt()
-        if (len < 8 || len > 25 * 1024 * 1024) throw IOException("非法包长 $len")
+        if (len < 8 || len > 30 * 1024 * 1024) throw IOException("非法包长 $len")
         val body = ByteArray(len - 4)
         readExact(input, body)
         return body
@@ -254,8 +258,7 @@ class SonyTransport(private val context: Context? = null) {
             val ids = parseUint32Array(st.data)
             log("GetStorageIDs 成功: ${ids.size}个 id=${ids.joinToString(",")}")
         } else if (st.code == 0x2013) {
-            log("GetStorageIDs=0x2013 StoreNotAvailable: 相机未暴露存储卡照片列表")
-            log("提示：插SD卡，并把 网络→电脑遥控功能→静像保存目的地 设为 存储卡/电脑+存储卡")
+            log("GetStorageIDs=0x2013 StoreNotAvailable: 相机未通过标准存储列表暴露照片，将改走事件/直接句柄")
             storeUnavailableNotified = true
             withContext(Dispatchers.Main) { onStorageUnavailable?.invoke() }
         } else {
@@ -445,6 +448,7 @@ class SonyTransport(private val context: Context? = null) {
         sc.launch { pollObjectsLoop() }
     }
 
+    // 关键修正：标准 PTP/IP Event 包 = type(4) + eventCode(2) + transactionId(4) + params(4*n)，没有 ConnectionNumber
     private suspend fun eventLoop() {
         val es = evtSocket ?: return
         try { es.soTimeout = 0 } catch (_: Throwable) {}
@@ -453,26 +457,33 @@ class SonyTransport(private val context: Context? = null) {
                 val body = readFrame(es.getInputStream())
                 val bb = ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN)
                 val type = bb.getInt()
-                if (type == 8 && bb.remaining() >= 10) {
-                    if (bb.remaining() >= 4) bb.getInt()
+                if (type == 8 && bb.remaining() >= 6) {
                     val eventCode = bb.getShort().toInt() and 0xFFFF
-                    if (bb.remaining() >= 4) bb.getInt()
+                    val eventTid = if (bb.remaining() >= 4) bb.getInt() else 0
                     val params = ArrayList<Int>()
                     while (bb.remaining() >= 4) params.add(bb.getInt())
 
-                    if (eventCountLogged < 30) {
+                    if (eventCountLogged < 60) {
                         eventCountLogged++
-                        log("事件: code=0x${eventCode.toString(16)} params=${params.joinToString(",")}")
+                        log("事件: code=0x${eventCode.toString(16)} tid=$eventTid params=${params.joinToString(",")}")
                     }
 
-                    if ((eventCode == 0x4002 || eventCode == 0xC201 || eventCode == 0xC202) &&
-                        params.isNotEmpty()
-                    ) {
+                    // ObjectAdded (0x4002) 或带对象句柄的拍照事件
+                    if ((eventCode == 0x4002 || eventCode == 0xC201 || eventCode == 0xC202 || eventCode == 0xC004) && params.isNotEmpty()) {
                         val h = params[0]
                         if (h > 0 && h != 0xFFFFC002.toInt()) {
                             if (h > baselineHandle) baselineHandle = h
                             val sc = autoScope
                             if (sc != null) sc.launch { handleNewObject(h) }
+                        }
+                    } else if (eventCode == 0xC201 || eventCode == 0xC202 || eventCode == 0xC004) {
+                        // 捕获/传输完成事件，若没带句柄，等一会儿触发一次句柄探测
+                        val sc = autoScope
+                        if (sc != null) {
+                            sc.launch {
+                                delay(300)
+                                probeHandlesAndImportNew()
+                            }
                         }
                     }
                 }
@@ -500,19 +511,53 @@ class SonyTransport(private val context: Context? = null) {
         } else if (storeResp.code == 0x2013) {
             if (!storeUnavailableNotified) {
                 storeUnavailableNotified = true
-                log("GetStorageIDs=0x2013 (StoreNotAvailable)：相机未暴露存储卡照片列表")
-                log("提示：插SD卡，并把 网络→电脑遥控功能→静像保存目的地 设为 存储卡/电脑+存储卡")
+                log("GetStorageIDs=0x2013：尝试固定存储ID/全存储探测")
                 withContext(Dispatchers.Main) { onStorageUnavailable?.invoke() }
             }
         }
 
-        val fallback = sendCommand(0x1007, intArrayOf(0xFFFFFFFF.toInt(), 0, 0), 2, timeoutMs = 3000)
-        if (fallback.code == 0x2001 && fallback.data != null) {
-            anySuccess = true
-            allHandles.addAll(parseUint32Array(fallback.data))
+        // 尝试固定存储ID与全存储
+        val candidateStores = intArrayOf(
+            0xFFFFFFFF.toInt(),
+            0x00000001,
+            0x00010001,
+            0x00010000,
+            0x80000001.toInt()
+        )
+        for (sid in candidateStores) {
+            val hResp = sendCommand(0x1007, intArrayOf(sid, 0, 0), 2, timeoutMs = 2500)
+            if (hResp.code == 0x2001 && hResp.data != null) {
+                anySuccess = true
+                val list = parseUint32Array(hResp.data)
+                if (list.isNotEmpty()) allHandles.addAll(list)
+            }
         }
 
         return Pair(anySuccess, allHandles.toList())
+    }
+
+    private suspend fun probeHandlesAndImportNew() {
+        val (ok, handles) = fetchAllHandlesOnce()
+        if (!ok) return
+        val maxH = handles.maxOrNull() ?: 0
+
+        if (!initialSyncDone) {
+            initialSyncDone = true
+            baselineHandle = maxH
+            for (h in handles) seenHandles.add(h)
+            log("照片列表同步：${handles.size}个对象，基线=$maxH")
+            return
+        }
+
+        if (maxH > baselineHandle) baselineHandle = maxH
+        val newOnes = handles.filter { it > 0 && !seenHandles.contains(it) }.sorted()
+        if (newOnes.isNotEmpty()) {
+            log("发现新对象句柄: ${newOnes.joinToString(",")}")
+            val sc = autoScope
+            for (h in newOnes) {
+                if (sc != null) sc.launch { handleNewObject(h) }
+            }
+        }
     }
 
     private suspend fun pollObjectsLoop() {
@@ -545,12 +590,34 @@ class SonyTransport(private val context: Context? = null) {
                 }
             } else {
                 if (pollCounter % 15 == 0) {
-                    log("照片轮询：存储不可用(0x2013)，继续等待...")
+                    log("照片轮询：标准存储不可用，继续监听事件/重试...")
                 }
             }
 
             delay(1000)
         }
+    }
+
+    private suspend fun downloadObjectByHandle(handle: Int): ByteArray? {
+        // 先尝试标准 GetObject 0x1009
+        val obj = sendCommand(0x1009, intArrayOf(handle), 2, timeoutMs = 60000)
+        log("GetObject(0x1009) handle=$handle code=0x${obj.code.toString(16)} size=${obj.data?.size ?: 0}")
+        if (obj.code == 0x2001 && obj.data != null) {
+            val j = extractJpeg(obj.data)
+            if (j != null && j.size > 10000) return j
+            log("  GetObject 数据非有效JPG size=${j?.size ?: 0} 头=${hexHead(obj.data)}")
+        }
+
+        // 再尝试索尼 GetObject 扩展 0x101B
+        val obj2 = sendCommand(0x101B, intArrayOf(handle, 0, 0xFFFFFFFF.toInt()), 2, timeoutMs = 60000)
+        log("GetObject(0x101B) handle=$handle code=0x${obj2.code.toString(16)} size=${obj2.data?.size ?: 0}")
+        if (obj2.code == 0x2001 && obj2.data != null) {
+            val j = extractJpeg(obj2.data)
+            if (j != null && j.size > 10000) return j
+            log("  0x101B 数据非有效JPG size=${j?.size ?: 0} 头=${hexHead(obj2.data)}")
+        }
+
+        return null
     }
 
     private suspend fun handleNewObject(handle: Int) {
@@ -571,19 +638,12 @@ class SonyTransport(private val context: Context? = null) {
                     return@withLock
                 }
 
-                val obj = sendCommand(0x1009, intArrayOf(handle), 2, timeoutMs = 60000)
-                log("GetObject handle=$handle code=0x${obj.code.toString(16)} size=${obj.data?.size ?: 0}")
-
-                if (obj.code == 0x2001 && obj.data != null) {
-                    val j = extractJpeg(obj.data)
-                    if (j != null && j.size > 10000) {
-                        log("下载JPG原图成功 handle=$handle JPEG=${j.size}B")
-                        onPhotoDownloaded?.invoke(j)
-                    } else {
-                        log("对象不是有效JPG handle=$handle size=${j?.size ?: 0} 头=${hexHead(obj.data)}")
-                    }
+                val jpeg = downloadObjectByHandle(handle)
+                if (jpeg != null) {
+                    log("下载JPG原图成功 handle=$handle JPEG=${jpeg.size}B")
+                    onPhotoDownloaded?.invoke(jpeg)
                 } else {
-                    log("下载原图失败 handle=$handle code=0x${obj.code.toString(16)}")
+                    log("下载原图失败 handle=$handle")
                 }
             } catch (e: Throwable) {
                 log("自动导入异常 handle=$handle: ${e.javaClass.simpleName}: ${e.message}")
