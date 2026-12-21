@@ -2,6 +2,8 @@ package com.example.sonymonitor
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -32,6 +34,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -49,6 +52,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : Activity() {
@@ -60,10 +66,15 @@ class MainActivity : Activity() {
     private var previewImage: ImageView? = null
     private var histogramView: HistogramView? = null
     private var logTextConnect: TextView? = null
+    private var logScrollConnect: ScrollView? = null
     private var lutInfoText: TextView? = null
     private var lutListContainer: LinearLayout? = null
 
+    private var importStatusText: TextView? = null
+    private var importProgress: ProgressBar? = null
+
     private val logBuilder = StringBuilder()
+    private val logLock = Any()
 
     @Volatile
     private var rawUnrotated: Bitmap? = null
@@ -86,6 +97,7 @@ class MainActivity : Activity() {
 
     private val prefs by lazy { getSharedPreferences("sony_monitor_ui", Context.MODE_PRIVATE) }
     private val lutDir: File by lazy { File(filesDir, "luts").apply { mkdirs() } }
+    private val logFile: File by lazy { File(filesDir, "sony_monitor.log") }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -94,6 +106,7 @@ class MainActivity : Activity() {
             WindowManager.LayoutParams.FLAG_FULLSCREEN
         )
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        loadLogFromFile()
         showConnectScreen()
     }
 
@@ -103,11 +116,48 @@ class MainActivity : Activity() {
         return resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     }
 
+    private fun loadLogFromFile() {
+        try {
+            if (logFile.exists()) {
+                val text = logFile.readText()
+                synchronized(logLock) {
+                    logBuilder.setLength(0)
+                    logBuilder.append(text.takeLast(20000))
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
     private fun appendLog(msg: String) {
-        runOnUiThread {
-            logBuilder.append(msg).append('\n')
-            logTextConnect?.text = logBuilder.toString()
+        val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        val line = "$time $msg"
+        synchronized(logLock) {
+            logBuilder.append(line).append('\n')
+            if (logBuilder.length > 25000) {
+                logBuilder.delete(0, logBuilder.length - 20000)
+            }
+            try {
+                logFile.appendText(line + "\n")
+            } catch (_: Throwable) {}
         }
+        runOnUiThread {
+            logTextConnect?.text = synchronized(logLock) { logBuilder.toString() }
+            logScrollConnect?.post { logScrollConnect?.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun setImportStatus(text: String, importing: Boolean) {
+        runOnUiThread {
+            importStatusText?.text = text
+            importProgress?.visibility = if (importing) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun copyLogToClipboard() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val text = synchronized(logLock) { logBuilder.toString() }
+        cm.setPrimaryClip(ClipData.newPlainText("SonyMonitorLog", text))
+        Toast.makeText(this, "日志已复制", Toast.LENGTH_SHORT).show()
     }
 
     private fun listLutFiles(): List<File> {
@@ -139,12 +189,14 @@ class MainActivity : Activity() {
         previewImage = null
         histogramView = null
         lutListContainer = null
+        importStatusText = null
+        importProgress = null
         rawUnrotated = null
 
         val root = ScrollView(this)
         val ll = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(28), dp(44), dp(28), dp(28))
+            setPadding(dp(24), dp(40), dp(24), dp(24))
         }
         root.addView(ll)
 
@@ -169,9 +221,9 @@ class MainActivity : Activity() {
         ll.addView(etPort)
 
         ll.addView(TextView(this).apply {
-            text = "1. 点下面“去连相机WiFi”，在系统Wi-Fi里连接相机热点并输入相机屏幕密码；\n2. 返回后点“连接相机”；\n3. 自动导入JPG原图需要相机插SD卡，并且相机菜单：网络 → 电脑遥控功能 → 静像保存目的地 设为“存储卡”或“电脑+存储卡”；拍摄格式选 JPEG 或 RAW+JPG。\n4. 进入监看后，点一下取景画面可在横屏/竖屏之间切换，按钮/直方图会跟着屏幕方向转。"
+            text = "自动导入JPG原图要求：相机插SD卡；网络→电脑遥控功能→静像保存目的地 设为“存储卡”或“电脑+存储卡”；拍摄格式含JPG。若保存目的地是“仅电脑”或没插卡，会报0x2013。"
             textSize = 12f
-            setPadding(0, dp(12), 0, dp(12))
+            setPadding(0, dp(10), 0, dp(10))
         })
 
         ll.addView(Button(this).apply {
@@ -186,7 +238,7 @@ class MainActivity : Activity() {
 
         val lutInfo = TextView(this).apply {
             textSize = 12f
-            setPadding(0, dp(6), 0, dp(6))
+            setPadding(0, dp(4), 0, dp(4))
         }
         lutInfoText = lutInfo
         ll.addView(lutInfo)
@@ -210,15 +262,36 @@ class MainActivity : Activity() {
             }
         })
 
-        val status = TextView(this).apply {
-            textSize = 11f
-            setTextIsSelectable(true)
-            setPadding(0, dp(8), 0, 0)
-            text = logBuilder.toString()
-        }
-        logTextConnect = status
-        ll.addView(status)
+        ll.addView(Button(this).apply {
+            text = "复制日志"
+            setOnClickListener { copyLogToClipboard() }
+        })
 
+        ll.addView(TextView(this).apply {
+            text = "日志"
+            textSize = 13f
+            setPadding(0, dp(8), 0, dp(4))
+        })
+
+        val logScroll = ScrollView(this).apply {
+            setBackgroundColor(Color.rgb(20, 20, 20))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(220)
+            )
+        }
+        val logText = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setTextIsSelectable(true)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            text = synchronized(logLock) { logBuilder.toString() }
+        }
+        logScroll.addView(logText)
+        ll.addView(logScroll)
+
+        logTextConnect = logText
+        logScrollConnect = logScroll
         setContentView(root)
     }
 
@@ -238,10 +311,10 @@ class MainActivity : Activity() {
     private fun startDiagnose(host: String, port: Int) {
         job?.cancel()
         renderJob?.cancel()
-        logBuilder.setLength(0)
         rawUnrotated = null
 
         showMonitorScreen()
+        setImportStatus("正在连接...", true)
         Toast.makeText(this, "正在连接相机...", Toast.LENGTH_SHORT).show()
 
         job = scope.launch {
@@ -251,9 +324,10 @@ class MainActivity : Activity() {
             t.onPhotoDownloaded = { jpeg -> importPhotoSilently(jpeg) }
             t.onStorageUnavailable = {
                 runOnUiThread {
+                    setImportStatus("存储不可用: 检查SD卡/保存目的地", false)
                     Toast.makeText(
                         this@MainActivity,
-                        "相机未返回照片列表(0x2013)。请插SD卡，并在相机菜单把“静像保存目的地”设为“存储卡”或“电脑+存储卡”，格式含JPG，然后重开电脑遥控重连。",
+                        "相机未返回照片列表(0x2013)。插SD卡，并把 网络→电脑遥控功能→静像保存目的地 设为 存储卡/电脑+存储卡。",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -262,13 +336,14 @@ class MainActivity : Activity() {
             val ok = withContext(Dispatchers.IO) { t.connectAndDiagnose(host, port) }
             if (!ok) {
                 withContext(Dispatchers.Main) {
-                    showConnectScreen()
-                    appendLog("连接失败：请确认相机电脑遥控/Wi-Fi，或重启相机再试")
+                    appendLog("连接失败")
                     Toast.makeText(this@MainActivity, "连接失败", Toast.LENGTH_SHORT).show()
+                    showConnectScreen()
                 }
                 return@launch
             }
 
+            setImportStatus("等待相机拍照...", false)
             appendLog("开始接收实时取景...")
             t.liveViewFrames()
                 .buffer(1, BufferOverflow.DROP_OLDEST)
@@ -290,11 +365,35 @@ class MainActivity : Activity() {
         applySavedLutOnStart()
     }
 
+    private fun makeDarkButton(text: String, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            this.text = text
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setPadding(dp(4), 0, dp(4), 0)
+            minimumWidth = 0
+            minimumHeight = 0
+            setBackgroundColor(Color.rgb(65, 65, 65))
+            setOnClickListener { onClick() }
+        }
+    }
+
     private fun buildMonitorView() {
         val landscape = isLandscape()
 
-        val root = FrameLayout(this).apply {
+        val root = LinearLayout(this).apply {
+            orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
+        }
+
+        // 取景框容器：独立区域，没有任何控件覆盖
+        val previewContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = if (landscape) {
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            } else {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            }
         }
 
         val iv = ImageView(this).apply {
@@ -308,91 +407,112 @@ class MainActivity : Activity() {
                 }
             }
         }
-        root.addView(iv, FrameLayout.LayoutParams(
+        previewContainer.addView(iv, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
 
-        // 左侧 LUT 列表（第一项“原图”）
-        val leftWidth = if (landscape) dp(124) else dp(94)
-        val leftPanel = LinearLayout(this).apply {
+        // 左侧 LUT 列表
+        val lutPanelWidth = if (landscape) dp(96) else ViewGroup.LayoutParams.MATCH_PARENT
+        val lutPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.argb(155, 0, 0, 0))
-            setPadding(dp(4), dp(6), dp(4), dp(6))
+            setBackgroundColor(Color.rgb(16, 16, 16))
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = if (landscape) {
+                LinearLayout.LayoutParams(dp(96), ViewGroup.LayoutParams.MATCH_PARENT)
+            } else {
+                LinearLayout.LayoutParams(0, dp(106), 1f)
+            }
         }
         val lutScroll = ScrollView(this)
         val lutList = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         lutScroll.addView(lutList)
-        leftPanel.addView(lutScroll, LinearLayout.LayoutParams(
+        lutPanel.addView(lutScroll, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
 
-        root.addView(leftPanel, FrameLayout.LayoutParams(
-            leftWidth,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        ).apply {
-            gravity = Gravity.START
-        })
-
-        // 右侧窄条：返回，后续功能也放这里
-        val rightBarWidth = if (landscape) dp(56) else dp(50)
-        val rightBar = LinearLayout(this).apply {
+        // 右侧控制区：进度/状态 + 返回 + 直方图
+        val rightPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.argb(150, 0, 0, 0))
-            setPadding(dp(4), dp(10), dp(4), dp(10))
+            setBackgroundColor(Color.rgb(16, 16, 16))
+            setPadding(dp(4), dp(6), dp(4), dp(6))
             gravity = Gravity.CENTER_HORIZONTAL
-        }
-        rightBar.addView(makeRightButton("返回") { showConnectScreen() })
-
-        root.addView(rightBar, FrameLayout.LayoutParams(
-            rightBarWidth,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply {
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-        })
-
-        // 右下角直方图（点一下可隐藏/显示），会随横竖屏一起转正
-        val histW = if (landscape) dp(104) else dp(86)
-        val histH = if (landscape) dp(64) else dp(54)
-        val hv = HistogramView(this).apply {
-            setBackgroundColor(Color.argb(140, 0, 0, 0))
-            setOnClickListener {
-                visibility = if (visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            layoutParams = if (landscape) {
+                LinearLayout.LayoutParams(dp(104), ViewGroup.LayoutParams.MATCH_PARENT)
+            } else {
+                LinearLayout.LayoutParams(dp(120), dp(106))
             }
         }
-        root.addView(hv, FrameLayout.LayoutParams(histW, histH).apply {
-            gravity = Gravity.END or Gravity.BOTTOM
-            setMargins(dp(4), dp(4), rightBarWidth + dp(8), dp(8))
-        })
+
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
+            visibility = View.GONE
+        }
+        rightPanel.addView(progress, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+
+        val status = TextView(this).apply {
+            text = "空闲"
+            textSize = 9f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            maxLines = 2
+        }
+        rightPanel.addView(status, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(4) })
+
+        val btnBack = makeDarkButton("返回") { showConnectScreen() }
+        rightPanel.addView(btnBack, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(36)
+        ).apply { bottomMargin = dp(4) })
+
+        val hv = HistogramView(this).apply {
+            setBackgroundColor(Color.rgb(10, 10, 10))
+        }
+        val histH = if (landscape) dp(64) else dp(40)
+        rightPanel.addView(hv, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            histH
+        ))
+
+        if (landscape) {
+            root.addView(lutPanel)
+            root.addView(previewContainer)
+            root.addView(rightPanel)
+        } else {
+            root.addView(previewContainer)
+            val bottomRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(106)
+                )
+            }
+            // 竖屏时左 LUT 列表占剩余宽度，右侧控制区在右下角
+            lutPanel.layoutParams = LinearLayout.LayoutParams(0, dp(106), 1f)
+            bottomRow.addView(lutPanel)
+            bottomRow.addView(rightPanel)
+            root.addView(bottomRow)
+        }
 
         previewImage = iv
         histogramView = hv
         lutListContainer = lutList
+        importStatusText = status
+        importProgress = progress
         logTextConnect = null
+        logScrollConnect = null
         lutInfoText = null
         setContentView(root)
 
         refreshMonitorLutList()
-    }
-
-    private fun makeRightButton(text: String, onClick: () -> Unit): Button {
-        return Button(this).apply {
-            this.text = text
-            textSize = 11f
-            setTextColor(Color.WHITE)
-            setPadding(0, 0, 0, 0)
-            minimumWidth = 0
-            minimumHeight = 0
-            setBackgroundColor(Color.argb(165, 70, 70, 70))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(40)
-            ).apply { bottomMargin = dp(6) }
-            setOnClickListener { onClick() }
-        }
     }
 
     private fun refreshMonitorLutList() {
@@ -408,14 +528,16 @@ class MainActivity : Activity() {
             val item = TextView(this).apply {
                 text = name
                 textSize = 11f
-                maxLines = 2
-                setPadding(dp(4), dp(6), dp(4), dp(6))
-                setTextColor(if (selected) Color.BLACK else Color.WHITE)
-                setBackgroundColor(if (selected) Color.rgb(255, 165, 0) else Color.argb(130, 40, 40, 40))
+                maxLines = 1
+                setPadding(dp(4), dp(5), dp(4), dp(5))
+                setTextColor(Color.WHITE)
+                setBackgroundColor(
+                    if (selected) Color.rgb(92, 92, 92) else Color.rgb(45, 45, 45)
+                )
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(3) }
+                ).apply { bottomMargin = dp(2) }
                 setOnClickListener { selectLutByName(name) }
             }
             container.addView(item)
@@ -515,19 +637,29 @@ class MainActivity : Activity() {
     }
 
     private fun importPhotoSilently(jpegBytes: ByteArray) {
+        setImportStatus("正在导入 ${jpegBytes.size / 1024}KB...", true)
+        appendLog("开始静默导入照片：${jpegBytes.size}B")
+
         scope.launch(Dispatchers.Default) {
             photoImportMutex.withLock {
                 try {
                     val lut = currentLut
                     if (lut == null) {
-                        saveJpegBytesToGallery(jpegBytes)
-                        appendLog("自动导入原图 JPG：${jpegBytes.size / 1024} KB")
+                        val ok = saveJpegBytesToGallery(jpegBytes)
+                        if (ok) {
+                            appendLog("已保存相机原始JPG到相册")
+                            setImportStatus("导入成功(原图)", false)
+                        } else {
+                            appendLog("保存相机原始JPG失败")
+                            setImportStatus("导入失败: 保存相册失败", false)
+                        }
                         return@withLock
                     }
 
                     var bmp: Bitmap? = try {
                         decodeWithOrientation(jpegBytes, null)
-                    } catch (_: Throwable) {
+                    } catch (e: Throwable) {
+                        appendLog("原图解碼异常: ${e.message}")
                         null
                     }
 
@@ -546,21 +678,29 @@ class MainActivity : Activity() {
                             if (copy != null) work = copy
                         }
                         applyLutInPlace(work, lut)
-                        saveBitmapToGallery(work, "SonyLUT_${System.currentTimeMillis()}.jpg")
-                        appendLog("自动导入并套LUT：${work.width}x${work.height}")
+                        val ok = saveBitmapToGallery(work, "SonyLUT_${System.currentTimeMillis()}.jpg")
+                        if (ok) {
+                            appendLog("套LUT并保存成功：${work.width}x${work.height}")
+                            setImportStatus("导入成功+LUT", false)
+                        } else {
+                            appendLog("套LUT后保存相册失败")
+                            setImportStatus("导入失败: 保存相册失败", false)
+                        }
                     } else {
                         appendLog("自动导入失败：图片解码失败")
+                        setImportStatus("导入失败: 解码失败", false)
                     }
                 } catch (e: Throwable) {
-                    appendLog("自动导入异常：${e.message}")
+                    appendLog("自动导入异常：${e.javaClass.simpleName}: ${e.message}")
+                    setImportStatus("导入失败: ${e.message}", false)
                 }
             }
         }
     }
 
-    private fun saveJpegBytesToGallery(bytes: ByteArray) {
+    private fun saveJpegBytesToGallery(bytes: ByteArray): Boolean {
         val name = "Sony_${System.currentTimeMillis()}.jpg"
-        try {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, name)
@@ -573,7 +713,8 @@ class MainActivity : Activity() {
                     contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
                     val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
                     contentResolver.update(uri, done, null, null)
-                }
+                    true
+                } else false
             } else {
                 val dir = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
@@ -582,14 +723,16 @@ class MainActivity : Activity() {
                 val f = File(dir, name)
                 f.writeBytes(bytes)
                 MediaScannerConnection.scanFile(this, arrayOf(f.absolutePath), arrayOf("image/jpeg"), null)
+                true
             }
         } catch (e: Throwable) {
             appendLog("保存原图失败：${e.message}")
+            false
         }
     }
 
-    private fun saveBitmapToGallery(bmp: Bitmap, name: String) {
-        try {
+    private fun saveBitmapToGallery(bmp: Bitmap, name: String): Boolean {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, name)
@@ -604,7 +747,8 @@ class MainActivity : Activity() {
                     }
                     val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
                     contentResolver.update(uri, done, null, null)
-                }
+                    true
+                } else false
             } else {
                 val dir = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
@@ -615,9 +759,11 @@ class MainActivity : Activity() {
                     bmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
                 }
                 MediaScannerConnection.scanFile(this, arrayOf(f.absolutePath), arrayOf("image/jpeg"), null)
+                true
             }
         } catch (e: Throwable) {
             appendLog("保存套LUT照片失败：${e.message}")
+            false
         }
     }
 
@@ -673,7 +819,7 @@ class MainActivity : Activity() {
             ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
             ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
             ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
             ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
             ExifInterface.ORIENTATION_TRANSPOSE -> {
                 matrix.postRotate(90f)
@@ -799,7 +945,7 @@ class MainActivity : Activity() {
                 var index = 2
                 while (File(lutDir, "$candidate.cube").exists()) {
                     candidate = "${base}_$index"
-                    index++
+                      index++
                 }
 
                 File(lutDir, "$candidate.cube").writeText(text)
