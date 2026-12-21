@@ -1,5 +1,6 @@
 package com.example.sonymonitor
 
+import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -38,7 +39,21 @@ data class PtpResp(
     val data: ByteArray?,
 )
 
-class SonyTransport {
+data class HandshakeVariant(
+    val id: Int,
+    val name: String,
+    val encoding: String,    // "UTF16LE" 或 "ASCII"
+    val lengthMode: String,  // "CHAR" / "BYTE" / "CHAR_WITH_NULL" / "BYTE_WITH_NULL"
+    val nullBytes: Int,      // 0 / 1 / 2
+    val version: Int         // 0x00010000 / 0x00010001
+)
+
+data class HandshakeOk(
+    val socket: Socket,
+    val connectionNumber: Int
+)
+
+class SonyTransport(private val context: Context? = null) {
 
     var onLog: ((String) -> Unit)? = null
 
@@ -57,41 +72,57 @@ class SonyTransport {
         onLog?.invoke(msg)
     }
 
+    private val variants = listOf(
+        HandshakeVariant(1, "UTF16-char-null2-v1.0", "UTF16LE", "CHAR", 2, 0x00010000),
+        HandshakeVariant(2, "UTF16-char-null2-v1.1", "UTF16LE", "CHAR", 2, 0x00010001),
+        HandshakeVariant(3, "UTF16-char-null0-v1.0", "UTF16LE", "CHAR", 0, 0x00010000),
+        HandshakeVariant(4, "UTF16-char-null0-v1.1", "UTF16LE", "CHAR", 0, 0x00010001),
+        HandshakeVariant(5, "UTF16-byte-null2-v1.0", "UTF16LE", "BYTE", 2, 0x00010000),
+        HandshakeVariant(6, "UTF16-byte-null2-v1.1", "UTF16LE", "BYTE", 2, 0x00010001),
+        HandshakeVariant(7, "UTF16-byte-null0-v1.0", "UTF16LE", "BYTE", 0, 0x00010000),
+        HandshakeVariant(8, "UTF16-byte-null0-v1.1", "UTF16LE", "BYTE", 0, 0x00010001),
+        HandshakeVariant(9, "UTF16-char+null-null2-v1.0", "UTF16LE", "CHAR_WITH_NULL", 2, 0x00010000),
+        HandshakeVariant(10, "UTF16-char+null-null2-v1.1", "UTF16LE", "CHAR_WITH_NULL", 2, 0x00010001),
+        HandshakeVariant(11, "UTF16-byte+null-null2-v1.0", "UTF16LE", "BYTE_WITH_NULL", 2, 0x00010000),
+        HandshakeVariant(12, "UTF16-byte+null-null2-v1.1", "UTF16LE", "BYTE_WITH_NULL", 2, 0x00010001),
+        HandshakeVariant(13, "ASCII-char-null1-v1.0", "ASCII", "CHAR", 1, 0x00010000),
+        HandshakeVariant(14, "ASCII-char-null1-v1.1", "ASCII", "CHAR", 1, 0x00010001),
+        HandshakeVariant(15, "ASCII-char-null0-v1.0", "ASCII", "CHAR", 0, 0x00010000),
+        HandshakeVariant(16, "ASCII-char-null0-v1.1", "ASCII", "CHAR", 0, 0x00010001),
+        HandshakeVariant(17, "ASCII-char+null-null1-v1.0", "ASCII", "CHAR_WITH_NULL", 1, 0x00010000),
+        HandshakeVariant(18, "ASCII-char+null-null1-v1.1", "ASCII", "CHAR_WITH_NULL", 1, 0x00010001),
+    )
+
     suspend fun connect(host: String, port: Int) = withContext(Dispatchers.IO) {
-        log("TCP 连接 $host:$port ...")
-        val cs = Socket().apply {
-            soTimeout = 5000 // 关键：读数据最多等 5 秒
-            connect(InetSocketAddress(host, port), 5000)
-            tcpNoDelay = true
+        val prefs = context?.getSharedPreferences("sony_monitor", Context.MODE_PRIVATE)
+        val savedId = prefs?.getInt("preferred_handshake_id", -1) ?: -1
+        if (savedId != -1) log("上次成功握手编号: #$savedId，优先尝试")
+
+        val ordered = variants.sortedBy { if (it.id == savedId) 0 else 1 }
+
+        var ok: HandshakeOk? = null
+        var successVariant: HandshakeVariant? = null
+
+        for (v in ordered) {
+            log("尝试握手 #${v.id} ${v.name}")
+            val res = tryHandshake(host, port, v)
+            if (res != null) {
+                ok = res
+                successVariant = v
+                break
+            }
+            delay(300)
         }
-        cmdSocket = cs
-        log("TCP 已连接，发送 Init_Command...")
 
-        val guid = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        val name = "SonyMonitor"
-        val nameUtf16 = name.toByteArray(Charsets.UTF_16LE)
+        if (ok == null || successVariant == null) {
+            throw IOException("所有 18 种握手都被相机断开。请重启相机进入 PC Remote 后再试。")
+        }
 
-        // 标准 PTP/IP Init_Command_Request：
-        // len(4) + type(4) + guid(16) + nameLen(1) + nameUtf16 + null(2) + version(4)
-        val reqLen = 4 + 4 + 16 + 1 + nameUtf16.size + 2 + 4
-        val b = ByteBuffer.allocate(reqLen).order(LE)
-        b.putInt(reqLen)
-        b.putInt(1)
-        b.put(guid)
-        b.put(name.length.toByte())
-        b.put(nameUtf16)
-        b.putShort(0)
-        b.putInt(0x00010000)
-
-        cs.getOutputStream().write(b.array())
-        cs.getOutputStream().flush()
-
-        val ackRaw = readPacket(cs.getInputStream())
-        val ack = ByteBuffer.wrap(ackRaw).order(LE)
-        val ackType = ack.int
-        if (ackType != 2) throw IOException("Init_Ack 类型不对: $ackType")
-        connectionNumber = ack.int
-        log("Init_Ack 成功 conn=$connectionNumber")
+        cmdSocket = ok.socket
+        connectionNumber = ok.connectionNumber
+        transactionId = 0
+        prefs?.edit()?.putInt("preferred_handshake_id", successVariant.id)?.apply()
+        log("握手成功 #${successVariant.id} ${successVariant.name} conn=$connectionNumber")
 
         log("建立事件通道...")
         val es = Socket().apply {
@@ -105,8 +136,7 @@ class SonyTransport {
         eb.putInt(connectionNumber)
         es.getOutputStream().write(eb.array())
         es.getOutputStream().flush()
-        val evtAckRaw = readPacket(es.getInputStream())
-        val evtAck = ByteBuffer.wrap(evtAckRaw).order(LE).int
+        val evtAck = ByteBuffer.wrap(readPacket(es.getInputStream())).order(LE).int
         if (evtAck != 4) throw IOException("Event_Ack 类型不对: $evtAck")
         evtSocket = es
         log("事件通道已建立")
@@ -128,12 +158,72 @@ class SonyTransport {
         log("PTP/IP 就绪，开始取流")
     }
 
+    private fun tryHandshake(host: String, port: Int, v: HandshakeVariant): HandshakeOk? {
+        var cs: Socket? = null
+        return try {
+            cs = Socket().apply {
+                soTimeout = 3000
+                connect(InetSocketAddress(host, port), 3000)
+                tcpNoDelay = true
+            }
+            val guid = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            val req = buildInitCommand(guid, "SonyMonitor", v)
+            cs.getOutputStream().write(req)
+            cs.getOutputStream().flush()
+
+            val ackRaw = readPacket(cs.getInputStream())
+            val ack = ByteBuffer.wrap(ackRaw).order(LE)
+            val ackType = ack.int
+            if (ackType != 2) {
+                log("  #${v.id} 返回类型错误: $ackType")
+                cs.close()
+                null
+            } else {
+                val conn = ack.int
+                HandshakeOk(cs, conn)
+            }
+        } catch (e: Exception) {
+            log("  #${v.id} 失败: ${e.message}")
+            try { cs?.close() } catch (_: Exception) {}
+            null
+        }
+    }
+
+    private fun buildInitCommand(
+        guid: ByteArray,
+        deviceName: String,
+        v: HandshakeVariant
+    ): ByteArray {
+        val encoded = when (v.encoding) {
+            "ASCII" -> deviceName.toByteArray(Charsets.US_ASCII)
+            else -> deviceName.toByteArray(Charsets.UTF_16LE)
+        }
+        val charCount = deviceName.length
+        val byteCount = encoded.size
+        val lenByte: Int = when (v.lengthMode) {
+            "BYTE" -> byteCount
+            "CHAR_WITH_NULL" -> charCount + 1
+            "BYTE_WITH_NULL" -> byteCount + 1
+            else -> charCount
+        }
+        val totalLen = 4 + 4 + 16 + 1 + encoded.size + v.nullBytes + 4
+        val b = ByteBuffer.allocate(totalLen).order(LE)
+        b.putInt(totalLen)
+        b.putInt(1)
+        b.put(guid)
+        b.put(lenByte.toByte())
+        b.put(encoded)
+        repeat(v.nullBytes) { b.put(0.toByte()) }
+        b.putInt(v.version)
+        return b.array()
+    }
+
     private fun readPacket(input: InputStream): ByteArray {
         val lenBuf = ByteArray(4)
         try {
             input.readFully(lenBuf)
         } catch (e: SocketTimeoutException) {
-            throw IOException("等待相机回复超时（5秒），相机没回 PTP/IP 数据")
+            throw IOException("等待相机回复超时（3秒）")
         }
         val len = ByteBuffer.wrap(lenBuf).order(LE).int
         if (len < 8) throw IOException("非法包长 $len")
