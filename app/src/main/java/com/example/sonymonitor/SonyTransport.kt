@@ -5,132 +5,223 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.BufferedInputStream
-import java.io.DataInputStream
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.IOException
-import java.net.HttpURLConnection
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.SecureRandom
+
+private val LE = ByteOrder.LITTLE_ENDIAN
+
+private fun InputStream.readFully(buf: ByteArray) {
+    var off = 0
+    while (off < buf.size) {
+        val n = read(buf, off, buf.size - off)
+        if (n < 0) throw EOFException("连接已断开")
+        off += n
+    }
+}
+
+data class PtpResp(
+    val opcode: Int,
+    val tid: Int,
+    val code: Int,
+    val params: IntArray,
+    val data: ByteArray?,
+)
 
 class SonyTransport {
 
-    private var apiBase = ""
-    @Volatile private var running = false
-    private var liveViewSocket: Socket? = null
+    var onLog: ((String) -> Unit)? = null
+
+    private var cmdSocket: Socket? = null
+    private var evtSocket: Socket? = null
+    private var connectionNumber = 0
+    private var transactionId = 0
+    private val ioMutex = Mutex()
+
+    @Volatile
+    private var running = false
+
+    val isRunning: Boolean get() = running
+
+    private fun log(msg: String) {
+        onLog?.invoke(msg)
+    }
 
     suspend fun connect(host: String, port: Int) = withContext(Dispatchers.IO) {
-        apiBase = "http://$host:$port/sony/camera"
-
-        // 1. 检查相机是否在线
-        val probe = postJson("""{"method":"getVersions","params":[],"id":1,"version":"1.0"}""")
-        if (!probe.contains("result")) {
-            throw IOException("相机无响应，请确认已开启遥控功能")
-        }
-
-        // 2. 启动遥控模式
-        postJson("""{"method":"startRecMode","params":[],"id":2,"version":"1.0"}""")
-        delay(600)
-
-        // 3. 开启实时取景，拿到流地址
-        val lv = postJson("""{"method":"startLiveview","params":[],"id":3,"version":"1.0"}""")
-        val match = Regex("\"liveviewURL\"\\s*:\\s*\"([^\"]+)\"").find(lv)
-        val liveViewUrl = match?.groupValues?.get(1)
-            ?: throw IOException("相机未返回 liveviewURL，可能不支持实时取景: $lv")
-
-        // 4. 连接实时取景 TCP 流
-        val uri = URL(liveViewUrl)
-        val sock = Socket().apply {
-            connect(InetSocketAddress(uri.host, uri.port), 5000)
+        log("连接 $host:$port ...")
+        val cs = Socket().apply {
+            connect(InetSocketAddress(host, port), 5000)
             tcpNoDelay = true
         }
-        liveViewSocket = sock
+        cmdSocket = cs
+
+        val guid = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val name = "SonyMonitor"
+        val nameUtf16 = name.toByteArray(Charsets.UTF_16LE)
+        val reqLen = 4 + 4 + 16 + 1 + nameUtf16.size + 4
+        val b = ByteBuffer.allocate(reqLen).order(LE)
+        b.putInt(reqLen)
+        b.putInt(1) // Init_Command_Request
+        b.put(guid)
+        b.put(name.length.toByte())
+        b.put(nameUtf16)
+        b.putInt(0x00010000)
+        cs.getOutputStream().write(b.array())
+        cs.getOutputStream().flush()
+
+        val ack = ByteBuffer.wrap(readPacket(cs.getInputStream())).order(LE)
+        val ackType = ack.int
+        if (ackType != 2) throw IOException("Init_Ack 类型不对: $ackType")
+        connectionNumber = ack.int
+        ack.position(ack.position() + 16)
+        val nLen = ack.get().toInt() and 0xFF
+        ack.position(ack.position() + nLen)
+        log("Init_Ack 成功 conn=$connectionNumber")
+
+        val es = Socket().apply {
+            connect(InetSocketAddress(host, port), 5000)
+            tcpNoDelay = true
+        }
+        val eb = ByteBuffer.allocate(12).order(LE)
+        eb.putInt(12)
+        eb.putInt(3) // Init_Event_Request
+        eb.putInt(connectionNumber)
+        es.getOutputStream().write(eb.array())
+        es.getOutputStream().flush()
+        val evtAck = ByteBuffer.wrap(readPacket(es.getInputStream())).order(LE).int
+        if (evtAck != 4) throw IOException("Event_Ack 类型不对: $evtAck")
+        evtSocket = es
+        log("事件通道已建立")
+
+        val open = sendCommand(0x1002, intArrayOf(1))
+        log("OpenSession resp=0x${open.code.toString(16)}")
+        if (open.code != 0x2001) throw IOException("OpenSession 失败: 0x${open.code.toString(16)}")
+
+        val sdio = sendCommand(0x9201, intArrayOf(1))
+        log("SDIO_Connect resp=0x${sdio.code.toString(16)}")
+
+        val info = sendCommand(0x1001, dataPhaseInfo = 2)
+        log("GetDeviceInfo resp=0x${info.code.toString(16)}, 数据=${info.data?.size ?: 0}")
+
+        // 尝试启动实时取景（不同固件返回可能不同）
+        val lvStart = sendCommand(0x9205, intArrayOf(0x00000008, 0))
+        log("StartLiveView(尝试) resp=0x${lvStart.code.toString(16)}")
+
         running = true
+        log("PTP/IP 就绪，开始取流")
+    }
+
+    private fun readPacket(input: InputStream): ByteArray {
+        val lenBuf = ByteArray(4)
+        input.readFully(lenBuf)
+        val len = ByteBuffer.wrap(lenBuf).order(LE).int
+        if (len < 8) throw IOException("非法包长 $len")
+        val body = ByteArray(len - 4)
+        input.readFully(body)
+        return body
+    }
+
+    private suspend fun sendCommand(
+        opcode: Int,
+        params: IntArray = intArrayOf(),
+        dataPhaseInfo: Int = 0
+    ): PtpResp = ioMutex.withLock {
+        val s = cmdSocket ?: throw IOException("未连接")
+        val tid = ++transactionId
+        val len = 4 + 4 + 4 + 2 + 4 + params.size * 4
+        val b = ByteBuffer.allocate(len).order(LE)
+        b.putInt(len)
+        b.putInt(6) // Command Request
+        b.putInt(dataPhaseInfo)
+        b.putShort(opcode.toShort())
+        b.putInt(tid)
+        params.forEach { b.putInt(it) }
+        s.getOutputStream().write(b.array())
+        s.getOutputStream().flush()
+
+        val body = readPacket(s.getInputStream())
+        val rb = ByteBuffer.wrap(body).order(LE)
+        val type = rb.int
+        if (type != 7) throw IOException("期望 Command Response，得到 $type")
+        val dpi = rb.int
+        val rOpcode = rb.short.toInt() and 0xFFFF
+        val rTid = rb.int
+        val code = rb.short.toInt() and 0xFFFF
+        val p = ArrayList<Int>()
+        while (rb.remaining() >= 4) p.add(rb.int)
+        val data = if (dpi == 2) readDataPhase(s.getInputStream()) else null
+        PtpResp(rOpcode, rTid, code, p.toIntArray(), data)
+    }
+
+    private fun readDataPhase(input: InputStream): ByteArray {
+        val sb = ByteBuffer.wrap(readPacket(input)).order(LE)
+        if (sb.int != 9) throw IOException("期望 Start Data")
+        sb.int
+        sb.long
+        val out = ByteArrayOutputStream()
+        while (true) {
+            val body = readPacket(input)
+            val bb = ByteBuffer.wrap(body).order(LE)
+            val t = bb.int
+            bb.int
+            when (t) {
+                0xA -> out.write(body, 8, body.size - 8)
+                0xB -> {
+                    out.write(body, 8, body.size - 8)
+                    break
+                }
+                else -> throw IOException("未知数据包 $t")
+            }
+        }
+        return out.toByteArray()
     }
 
     fun liveViewFrames(): Flow<ByteArray> = flow {
-        val sock = liveViewSocket ?: throw IOException("未连接")
-        val input = DataInputStream(BufferedInputStream(sock.getInputStream()))
-
         while (running) {
-            val jpeg = readPacket(input)
-            if (jpeg != null) {
-                emit(jpeg)
+            val r = sendCommand(0x9207, dataPhaseInfo = 2)
+            if (r.code == 0x2001 && r.data != null) {
+                extractJpeg(r.data)?.let { emit(it) }
             } else {
-                delay(30)
+                delay(100)
             }
         }
     }.flowOn(Dispatchers.IO)
 
-    private fun readPacket(input: DataInputStream): ByteArray? {
-        // Common Header 8 字节
-        val common = ByteArray(8)
-        input.readFully(common)
-
-        // Payload Header 128 字节
-        val header = ByteArray(128)
-        input.readFully(header)
-
-        val buf = ByteBuffer.wrap(header).order(ByteOrder.BIG_ENDIAN)
-        val magic = buf.int
-        if (magic != 0x24356879.toInt()) {
-            return null
+    private fun extractJpeg(data: ByteArray): ByteArray? {
+        var start = -1
+        for (i in 0 until data.size - 1) {
+            if (data[i] == 0xFF.toByte() && data[i + 1] == 0xD8.toByte()) {
+                start = i
+                break
+            }
         }
-
-        // JPEG 大小：3 字节大端
-        val b1 = buf.get().toInt() and 0xFF
-        val b2 = buf.get().toInt() and 0xFF
-        val b3 = buf.get().toInt() and 0xFF
-        val jpegSize = (b1 shl 16) or (b2 shl 8) or b3
-
-        // Padding 大小：1 字节
-        val paddingSize = buf.get().toInt() and 0xFF
-
-        if (jpegSize <= 0 || jpegSize > 10 * 1024 * 1024) {
-            throw IOException("JPEG 大小异常: $jpegSize")
+        if (start < 0) return null
+        var end = -1
+        for (i in start + 2 until data.size - 1) {
+            if (data[i] == 0xFF.toByte() && data[i + 1] == 0xD9.toByte()) {
+                end = i + 2
+                break
+            }
         }
-
-        val jpeg = ByteArray(jpegSize)
-        input.readFully(jpeg)
-
-        if (paddingSize > 0) {
-            val skipBuf = ByteArray(paddingSize)
-            input.readFully(skipBuf)
-        }
-
-        return jpeg
-    }
-
-    private fun postJson(body: String): String {
-        val conn = (URL(apiBase).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 5000
-            readTimeout = 5000
-            setRequestProperty("Content-Type", "application/json")
-        }
-        conn.outputStream.use { it.write(body.toByteArray()) }
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val resp = stream?.bufferedReader()?.use { it.readText() } ?: ""
-        conn.disconnect()
-        if (code !in 200..299) {
-            throw IOException("HTTP $code: $resp")
-        }
-        return resp
+        if (end < 0) return null
+        return data.copyOfRange(start, end)
     }
 
     suspend fun disconnect() = withContext(Dispatchers.IO) {
         running = false
-        try {
-            if (apiBase.isNotEmpty()) {
-                postJson("""{"method":"stopLiveview","params":[],"id":99,"version":"1.0"}""")
-            }
-        } catch (_: Exception) {}
-        try { liveViewSocket?.close() } catch (_: Exception) {}
-        liveViewSocket = null
+        try { if (cmdSocket != null) sendCommand(0x9205, intArrayOf(0x00000009, 0)) } catch (_: Exception) {}
+        try { cmdSocket?.close() } catch (_: Exception) {}
+        try { evtSocket?.close() } catch (_: Exception) {}
+        cmdSocket = null
+        evtSocket = null
     }
 }
