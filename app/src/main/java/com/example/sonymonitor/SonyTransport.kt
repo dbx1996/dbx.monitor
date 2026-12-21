@@ -20,8 +20,6 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.SecureRandom
 
-private val LE = ByteOrder.LITTLE_ENDIAN
-
 private fun InputStream.readFully(buf: ByteArray) {
     var off = 0
     while (off < buf.size) {
@@ -36,7 +34,7 @@ data class PtpResp(
     val tid: Int,
     val code: Int,
     val params: IntArray,
-    val data: ByteArray?,
+    val data: ByteArray?
 )
 
 class SonyTransport(private val context: Context? = null) {
@@ -50,6 +48,7 @@ class SonyTransport(private val context: Context? = null) {
 
     @Volatile
     private var running = false
+
     val isRunning: Boolean get() = running
 
     private fun log(msg: String) {
@@ -69,7 +68,7 @@ class SonyTransport(private val context: Context? = null) {
         val name = "SonyMonitor"
         val nameUtf16 = name.toByteArray(Charsets.UTF_16LE)
         val reqLen = 4 + 4 + 16 + 1 + nameUtf16.size + 2 + 4
-        val b = ByteBuffer.allocate(reqLen).order(LE)
+        val b = ByteBuffer.allocate(reqLen).order(ByteOrder.LITTLE_ENDIAN)
         b.putInt(reqLen)
         b.putInt(1)
         b.put(guid)
@@ -80,9 +79,9 @@ class SonyTransport(private val context: Context? = null) {
         cs.getOutputStream().write(b.array())
         cs.getOutputStream().flush()
 
-        val ack = ByteBuffer.wrap(readPacket(cs.getInputStream())).order(LE)
-        if (ack.int != 2) throw IOException("Init_Ack 类型错误")
-        connectionNumber = ack.int
+        val ackBuf = ByteBuffer.wrap(readPacket(cs.getInputStream())).order(ByteOrder.LITTLE_ENDIAN)
+        if (ackBuf.getInt() != 2) throw IOException("Init_Ack 类型错误")
+        connectionNumber = ackBuf.getInt()
         log("Init_Ack 成功 conn=$connectionNumber")
 
         val es = Socket().apply {
@@ -90,15 +89,18 @@ class SonyTransport(private val context: Context? = null) {
             connect(InetSocketAddress(host, port), 5000)
             tcpNoDelay = true
         }
-        val eb = ByteBuffer.allocate(12).order(LE)
+        val eb = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
         eb.putInt(12)
         eb.putInt(3)
         eb.putInt(connectionNumber)
         es.getOutputStream().write(eb.array())
         es.getOutputStream().flush()
-        if (ByteBuffer.wrap(readPacket(es.getInputStream())).order(LE).int != 4) {
-            throw IOException("Event_Ack 类型错误")
-        }
+
+        val evtAck = ByteBuffer.wrap(readPacket(es.getInputStream()))
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .getInt()
+        if (evtAck != 4) throw IOException("Event_Ack 类型错误")
+
         evtSocket = es
         log("事件通道已建立")
 
@@ -121,7 +123,7 @@ class SonyTransport(private val context: Context? = null) {
         log("SDIO_Connect 阶段3 resp=0x${s3.code.toString(16)}")
         if (s3.code != 0x2001) throw IOException("SDIO 阶段3 失败")
 
-        val propData = sendCommand(0x9209, dataPhaseInfo = 2)
+        val propData = sendCommand(0x9209, intArrayOf(), 2)
         log("GetAllDevicePropData resp=0x${propData.code.toString(16)}")
 
         val lvStart = sendCommand(0x9205, intArrayOf(0x00000008, 0))
@@ -138,17 +140,11 @@ class SonyTransport(private val context: Context? = null) {
         } catch (e: SocketTimeoutException) {
             throw IOException("等待相机回复超时")
         }
-        val len = ByteBuffer.wrap(lenBuf).order(LE).int
+        val len = ByteBuffer.wrap(lenBuf).order(ByteOrder.LITTLE_ENDIAN).getInt()
         if (len < 8) throw IOException("非法包长 $len")
         val body = ByteArray(len - 4)
         try {
             input.readFully(body)
         } catch (e: SocketTimeoutException) {
             throw IOException("读取数据超时")
-        }
-        return body
-    }
-
-    private suspend fun sendCommand(
-        opcode: Int,
-        params: IntArray = intArray
+        
