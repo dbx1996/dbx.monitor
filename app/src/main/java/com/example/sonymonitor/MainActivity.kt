@@ -2,19 +2,12 @@ package com.example.sonymonitor
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothManager
-import android.bluetooth.le.BluetoothLeScanner
-import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanResult
-import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -28,8 +21,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
-import android.os.Handler
-import android.os.Looper
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.Gravity
@@ -51,6 +42,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -63,19 +55,18 @@ class MainActivity : Activity() {
 
     private var transport: SonyTransport? = null
     private var job: Job? = null
+    private var renderJob: Job? = null
 
     private var previewImage: ImageView? = null
     private var histogramView: HistogramView? = null
     private var logTextConnect: TextView? = null
     private var lutInfoText: TextView? = null
+    private var lutListContainer: LinearLayout? = null
 
     private val logBuilder = StringBuilder()
 
     @Volatile
     private var rawUnrotated: Bitmap? = null
-
-    @Volatile
-    private var displayedPreview: Bitmap? = null
 
     @Volatile
     private var currentLut: CubeLut? = null
@@ -86,6 +77,9 @@ class MainActivity : Activity() {
     @Volatile
     private var previewRotation: Int = 90
 
+    @Volatile
+    private var isMonitorActive: Boolean = false
+
     private val lutCache = ConcurrentHashMap<String, CubeLut>()
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val photoImportMutex = Mutex()
@@ -93,41 +87,21 @@ class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("sony_monitor_ui", Context.MODE_PRIVATE) }
     private val lutDir: File by lazy { File(filesDir, "luts").apply { mkdirs() } }
 
-    private var awaitingLutImport = false
-
-    private var bluetoothAdapter: BluetoothAdapter? = null
-    private var leScanner: BluetoothLeScanner? = null
-    private var btReceiver: BroadcastReceiver? = null
-    private val foundBtDevices = LinkedHashMap<String, BluetoothDevice>()
-    private var btScanning = false
-    private val mainHandler = Handler(Looper.getMainLooper())
-
-    private val leScanCallback = object : ScanCallback() {
-        override fun onScanResult(callbackType: Int, result: ScanResult?) {
-            result?.device?.let { addBtDevice(it) }
-        }
-
-        override fun onBatchScanResults(results: MutableList<ScanResult>?) {
-            results?.forEach { it.device?.let { d -> addBtDevice(d) } }
-        }
-
-        override fun onScanFailed(errorCode: Int) {
-            // 忽略，等经典蓝牙发现结果
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setFlags(
             WindowManager.LayoutParams.FLAG_FULLSCREEN,
             WindowManager.LayoutParams.FLAG_FULLSCREEN
         )
-        val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-        bluetoothAdapter = bm?.adapter
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         showConnectScreen()
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun isLandscape(): Boolean {
+        return resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    }
 
     private fun appendLog(msg: String) {
         runOnUiThread {
@@ -147,9 +121,15 @@ class MainActivity : Activity() {
     }
 
     private fun showConnectScreen() {
+        isMonitorActive = false
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        if (resources.configuration.orientation != Configuration.ORIENTATION_PORTRAIT) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+
         job?.cancel()
+        renderJob?.cancel()
         val old = transport
         transport = null
         if (old != null) {
@@ -158,8 +138,8 @@ class MainActivity : Activity() {
 
         previewImage = null
         histogramView = null
+        lutListContainer = null
         rawUnrotated = null
-        displayedPreview = null
 
         val root = ScrollView(this)
         val ll = LinearLayout(this).apply {
@@ -189,10 +169,28 @@ class MainActivity : Activity() {
         ll.addView(etPort)
 
         ll.addView(TextView(this).apply {
-            text = "1. 可用蓝牙搜到相机后打开系统Wi-Fi，手动输入相机屏幕上的热点密码；\n2. 连好Wi-Fi后回来点“连接相机”；\n3. 自动导入原图需要相机插SD卡，并把“静像保存目的地”设为“存储卡/电脑+存储卡”，拍摄格式包含JPG。"
+            text = "1. 点下面“去连相机WiFi”，在系统Wi-Fi里连接相机热点并输入相机屏幕密码；\n2. 返回后点“连接相机”；\n3. 自动导入JPG原图需要相机插SD卡，并且相机菜单：网络 → 电脑遥控功能 → 静像保存目的地 设为“存储卡”或“电脑+存储卡”；拍摄格式选 JPEG 或 RAW+JPG。\n4. 进入监看后，点一下取景画面可在横屏/竖屏之间切换，按钮/直方图会跟着屏幕方向转。"
             textSize = 12f
             setPadding(0, dp(12), 0, dp(12))
         })
+
+        ll.addView(Button(this).apply {
+            text = "去连相机WiFi"
+            setOnClickListener { openWifiPanel() }
+        })
+
+        ll.addView(Button(this).apply {
+            text = "导入 LUT (.cube)"
+            setOnClickListener { pickLut() }
+        })
+
+        val lutInfo = TextView(this).apply {
+            textSize = 12f
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        lutInfoText = lutInfo
+        ll.addView(lutInfo)
+        refreshLutInfo()
 
         ll.addView(Button(this).apply {
             text = "连接相机"
@@ -212,27 +210,6 @@ class MainActivity : Activity() {
             }
         })
 
-        ll.addView(Button(this).apply {
-            text = "蓝牙找相机 → 去连WiFi"
-            setOnClickListener { onBluetoothSearchClicked() }
-        })
-
-        ll.addView(Button(this).apply {
-            text = "导入 LUT (.cube)"
-            setOnClickListener {
-                awaitingLutImport = true
-                pickLut()
-            }
-        })
-
-        val lutInfo = TextView(this).apply {
-            textSize = 12f
-            setPadding(0, dp(6), 0, dp(6))
-        }
-        lutInfoText = lutInfo
-        ll.addView(lutInfo)
-        refreshLutInfo()
-
         val status = TextView(this).apply {
             textSize = 11f
             setTextIsSelectable(true)
@@ -245,11 +222,24 @@ class MainActivity : Activity() {
         setContentView(root)
     }
 
+    private fun openWifiPanel() {
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= 29) {
+                Intent(Settings.Panel.ACTION_WIFI)
+            } else {
+                Intent(Settings.ACTION_WIFI_SETTINGS)
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {
+            try { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) } catch (_: Throwable) {}
+        }
+    }
+
     private fun startDiagnose(host: String, port: Int) {
         job?.cancel()
+        renderJob?.cancel()
         logBuilder.setLength(0)
         rawUnrotated = null
-        displayedPreview = null
 
         showMonitorScreen()
         Toast.makeText(this, "正在连接相机...", Toast.LENGTH_SHORT).show()
@@ -263,7 +253,7 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     Toast.makeText(
                         this@MainActivity,
-                        "提示：相机未返回存储卡照片列表(0x2013)。要自动导入JPG原图，请插SD卡并把“静像保存目的地”设为“存储卡/电脑+存储卡”。",
+                        "相机未返回照片列表(0x2013)。请插SD卡，并在相机菜单把“静像保存目的地”设为“存储卡”或“电脑+存储卡”，格式含JPG，然后重开电脑遥控重连。",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -293,7 +283,15 @@ class MainActivity : Activity() {
     }
 
     private fun showMonitorScreen() {
+        isMonitorActive = true
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        previewRotation = if (isLandscape()) 0 else 90
+        buildMonitorView()
+        applySavedLutOnStart()
+    }
+
+    private fun buildMonitorView() {
+        val landscape = isLandscape()
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -303,13 +301,11 @@ class MainActivity : Activity() {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.BLACK)
             setOnClickListener {
-                previewRotation = when (previewRotation % 360) {
-                    90 -> 0
-                    0 -> 270
-                    270 -> 180
-                    else -> 90
+                if (isLandscape()) {
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                } else {
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
                 }
-                renderCurrentPreview()
             }
         }
         root.addView(iv, FrameLayout.LayoutParams(
@@ -317,48 +313,72 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
 
-        // 右侧窄条按钮：LUT / 返回
+        // 左侧 LUT 列表（第一项“原图”）
+        val leftWidth = if (landscape) dp(124) else dp(94)
+        val leftPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.argb(155, 0, 0, 0))
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+        }
+        val lutScroll = ScrollView(this)
+        val lutList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        lutScroll.addView(lutList)
+        leftPanel.addView(lutScroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+
+        root.addView(leftPanel, FrameLayout.LayoutParams(
+            leftWidth,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ).apply {
+            gravity = Gravity.START
+        })
+
+        // 右侧窄条：返回，后续功能也放这里
+        val rightBarWidth = if (landscape) dp(56) else dp(50)
         val rightBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.argb(130, 0, 0, 0))
-            setPadding(dp(3), dp(6), dp(3), dp(6))
-            gravity = Gravity.CENTER
+            setBackgroundColor(Color.argb(150, 0, 0, 0))
+            setPadding(dp(4), dp(10), dp(4), dp(10))
+            gravity = Gravity.CENTER_HORIZONTAL
         }
-        rightBar.addView(makeStripButton("LUT") { showLutDialog() })
-        rightBar.addView(makeStripButton("返回") { showConnectScreen() })
+        rightBar.addView(makeRightButton("返回") { showConnectScreen() })
 
         root.addView(rightBar, FrameLayout.LayoutParams(
-            dp(50),
+            rightBarWidth,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
         })
 
-        // 左下角小直方图浮窗（不占布局）
+        // 右下角直方图（点一下可隐藏/显示），会随横竖屏一起转正
+        val histW = if (landscape) dp(104) else dp(86)
+        val histH = if (landscape) dp(64) else dp(54)
         val hv = HistogramView(this).apply {
             setBackgroundColor(Color.argb(140, 0, 0, 0))
             setOnClickListener {
                 visibility = if (visibility == View.VISIBLE) View.GONE else View.VISIBLE
             }
         }
-        root.addView(hv, FrameLayout.LayoutParams(
-            dp(96),
-            dp(60)
-        ).apply {
-            gravity = Gravity.START or Gravity.BOTTOM
-            setMargins(dp(8), dp(8), dp(8), dp(8))
+        root.addView(hv, FrameLayout.LayoutParams(histW, histH).apply {
+            gravity = Gravity.END or Gravity.BOTTOM
+            setMargins(dp(4), dp(4), rightBarWidth + dp(8), dp(8))
         })
 
         previewImage = iv
         histogramView = hv
+        lutListContainer = lutList
         logTextConnect = null
         lutInfoText = null
         setContentView(root)
 
-        applySavedLutOnStart()
+        refreshMonitorLutList()
     }
 
-    private fun makeStripButton(text: String, onClick: () -> Unit): Button {
+    private fun makeRightButton(text: String, onClick: () -> Unit): Button {
         return Button(this).apply {
             this.text = text
             textSize = 11f
@@ -366,12 +386,39 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, 0)
             minimumWidth = 0
             minimumHeight = 0
-            setBackgroundColor(Color.argb(160, 70, 70, 70))
+            setBackgroundColor(Color.argb(165, 70, 70, 70))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(42)
+                dp(40)
             ).apply { bottomMargin = dp(6) }
             setOnClickListener { onClick() }
+        }
+    }
+
+    private fun refreshMonitorLutList() {
+        val container = lutListContainer ?: return
+        container.removeAllViews()
+
+        val names = ArrayList<String>()
+        names.add("原图")
+        for (f in listLutFiles()) names.add(f.nameWithoutExtension)
+
+        for (name in names) {
+            val selected = name == currentLutName
+            val item = TextView(this).apply {
+                text = name
+                textSize = 11f
+                maxLines = 2
+                setPadding(dp(4), dp(6), dp(4), dp(6))
+                setTextColor(if (selected) Color.BLACK else Color.WHITE)
+                setBackgroundColor(if (selected) Color.rgb(255, 165, 0) else Color.argb(130, 40, 40, 40))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(3) }
+                setOnClickListener { selectLutByName(name) }
+            }
+            container.addView(item)
         }
     }
 
@@ -380,15 +427,18 @@ class MainActivity : Activity() {
         if (saved == "原图") {
             currentLutName = "原图"
             currentLut = null
+            refreshMonitorLutList()
             return
         }
         val f = File(lutDir, "$saved.cube")
         if (!f.exists()) {
             currentLutName = "原图"
             currentLut = null
+            refreshMonitorLutList()
             return
         }
         currentLutName = saved
+        refreshMonitorLutList()
         scope.launch {
             val lut = withContext(Dispatchers.Default) {
                 lutCache[saved] ?: parseCubeLut(f.readText()).also {
@@ -397,33 +447,19 @@ class MainActivity : Activity() {
             }
             if (currentLutName == saved) {
                 currentLut = lut
-                renderCurrentPreview()
+                rawUnrotated?.let { renderCurrentPreviewInternal(it) }
             }
         }
-    }
-
-    private fun showLutDialog() {
-        val names = ArrayList<String>()
-        names.add("原图")
-        for (f in listLutFiles()) names.add(f.nameWithoutExtension)
-
-        val selectedIndex = names.indexOf(currentLutName).coerceAtLeast(0)
-        AlertDialog.Builder(this)
-            .setTitle("选择 LUT")
-            .setSingleChoiceItems(names.toTypedArray(), selectedIndex) { dialog, which ->
-                dialog.dismiss()
-                selectLutByName(names[which])
-            }
-            .show()
     }
 
     private fun selectLutByName(name: String) {
         currentLutName = name
         prefs.edit().putString("selected_lut", name).apply()
+        refreshMonitorLutList()
 
         if (name == "原图") {
             currentLut = null
-            renderCurrentPreview()
+            rawUnrotated?.let { renderCurrentPreviewInternal(it) }
             return
         }
 
@@ -438,25 +474,22 @@ class MainActivity : Activity() {
             }
             if (currentLutName == name) {
                 currentLut = lut
-                renderCurrentPreview()
+                rawUnrotated?.let { renderCurrentPreviewInternal(it) }
             }
         }
     }
 
-    private fun renderCurrentPreview() {
-        val raw = rawUnrotated ?: return
-        renderCurrentPreviewInternal(raw)
-    }
-
     private fun renderCurrentPreviewInternal(raw: Bitmap) {
-        scope.launch {
+        renderJob?.cancel()
+        val degrees = previewRotation
+        val lut = currentLut
+        renderJob = scope.launch {
             val result = withContext(Dispatchers.Default) {
-                val work = preparePreviewBitmap(raw, previewRotation)
-                val lut = currentLut
+                val work = preparePreviewBitmap(raw, degrees)
                 if (lut != null) applyLutInPlace(work, lut)
                 work
             }
-            displayedPreview = result
+            if (!isActive) return@launch
             previewImage?.setImageBitmap(result)
             histogramView?.updateBitmap(result)
         }
@@ -481,14 +514,12 @@ class MainActivity : Activity() {
         return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
     }
 
-    // 相机按下快门后由 SonyTransport 自动回调，静默套 LUT + 存相册
     private fun importPhotoSilently(jpegBytes: ByteArray) {
         scope.launch(Dispatchers.Default) {
             photoImportMutex.withLock {
                 try {
                     val lut = currentLut
                     if (lut == null) {
-                        // 没选 LUT：直接保存相机原始 JPG 字节，保留原分辨率和 EXIF
                         saveJpegBytesToGallery(jpegBytes)
                         appendLog("自动导入原图 JPG：${jpegBytes.size / 1024} KB")
                         return@withLock
@@ -501,7 +532,6 @@ class MainActivity : Activity() {
                     }
 
                     if (bmp == null) {
-                        // 61MP 太大内存不够时降到 6000px，仍远高于取景预览帧
                         bmp = try {
                             decodeWithOrientation(jpegBytes, 6000)
                         } catch (_: Throwable) {
@@ -742,13 +772,7 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
 
-        if (requestCode == REQ_BT_ENABLE) {
-            if (resultCode == RESULT_OK) startBluetoothScan()
-            return
-        }
-
         if (requestCode == REQ_LUT && resultCode == RESULT_OK && data?.data != null) {
-            awaitingLutImport = false
             val uri: Uri = data.data!!
             try {
                 val text = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
@@ -781,6 +805,7 @@ class MainActivity : Activity() {
                 File(lutDir, "$candidate.cube").writeText(text)
                 lutCache[candidate] = parsed
                 refreshLutInfo()
+                refreshMonitorLutList()
                 Toast.makeText(this, "LUT 已保存：$candidate", Toast.LENGTH_SHORT).show()
             } catch (e: Throwable) {
                 Toast.makeText(this, "读取 LUT 失败: ${e.message}", Toast.LENGTH_LONG).show()
@@ -788,159 +813,18 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------- 蓝牙找相机 + 打开系统 Wi-Fi 面板 ----------
-
-    private fun hasBtPermissions(): Boolean {
-        val needed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
-        } else {
-            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
-        return needed.all {
-            checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
-        }
-    }
-
-    private fun onBluetoothSearchClicked() {
-        val adapter = bluetoothAdapter
-        if (adapter == null) {
-            Toast.makeText(this, "这台手机没有蓝牙", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (!hasBtPermissions()) {
-            val needed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
-            } else {
-                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-            }
-            requestPermissions(needed, REQ_BT_PERM)
-            return
-        }
-        if (!adapter.isEnabled) {
-            startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), REQ_BT_ENABLE)
-            return
-        }
-        startBluetoothScan()
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_BT_PERM) {
-            if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
-                onBluetoothSearchClicked()
-            } else {
-                Toast.makeText(this, "需要蓝牙/定位权限才能搜索相机蓝牙", Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
-    private fun startBluetoothScan() {
-        val adapter = bluetoothAdapter ?: return
-        if (btScanning) return
-        btScanning = true
-        foundBtDevices.clear()
-
-        try {
-            adapter.bondedDevices?.forEach { addBtDevice(it) }
-        } catch (_: Throwable) {}
-
-        val receiver = object : BroadcastReceiver() {
-            @Suppress("DEPRECATION")
-            override fun onReceive(context: Context, intent: Intent) {
-                if (intent.action == BluetoothDevice.ACTION_FOUND) {
-                    val device: BluetoothDevice? = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
-                    device?.let { addBtDevice(it) }
-                }
-            }
-        }
-        btReceiver = receiver
-        val filter = IntentFilter(BluetoothDevice.ACTION_FOUND)
-        try {
-            if (Build.VERSION.SDK_INT >= 33) {
-                registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
-            } else {
-                registerReceiver(receiver, filter)
-            }
-        } catch (_: Throwable) {}
-
-        try {
-            leScanner = adapter.bluetoothLeScanner
-            leScanner?.startScan(leScanCallback)
-        } catch (_: Throwable) {}
-
-        try { adapter.startDiscovery() } catch (_: Throwable) {}
-
-        Toast.makeText(this, "正在搜索蓝牙设备（约6秒）...", Toast.LENGTH_SHORT).show()
-        mainHandler.postDelayed({
-            stopBluetoothScan()
-            showBluetoothDeviceDialog()
-        }, 6000)
-    }
-
-    private fun addBtDevice(device: BluetoothDevice) {
-        val address = try { device.address } catch (_: Throwable) { return }
-        foundBtDevices[address] = device
-    }
-
-    private fun stopBluetoothScan() {
-        if (!btScanning) return
-        btScanning = false
-        try { leScanner?.stopScan(leScanCallback) } catch (_: Throwable) {}
-        leScanner = null
-        try { bluetoothAdapter?.cancelDiscovery() } catch (_: Throwable) {}
-        val r = btReceiver
-        if (r != null) {
-            try { unregisterReceiver(r) } catch (_: Throwable) {}
-        }
-        btReceiver = null
-    }
-
-    private fun showBluetoothDeviceDialog() {
-        val devices = foundBtDevices.values.toList()
-        if (devices.isEmpty()) {
-            Toast.makeText(this, "没有搜到蓝牙设备，请确认相机蓝牙已开启并在附近", Toast.LENGTH_LONG).show()
-            return
-        }
-        val names = devices.map { d ->
-            val n = try { d.name } catch (_: Throwable) { null }
-            if (n.isNullOrBlank()) d.address else "$n (${d.address})"
-        }.toTypedArray()
-
-        AlertDialog.Builder(this)
-            .setTitle("选择相机蓝牙（选后打开Wi-Fi）")
-            .setItems(names) { _, which ->
-                openWifiPanel()
-                Toast.makeText(
-                    this,
-                    "请在Wi-Fi里选择相机热点并输入相机屏幕上显示的密码，连好返回点“连接相机”",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    private fun openWifiPanel() {
-        try {
-            val intent = if (Build.VERSION.SDK_INT >= 29) {
-                Intent(Settings.Panel.ACTION_WIFI)
-            } else {
-                Intent(Settings.ACTION_WIFI_SETTINGS)
-            }
-            startActivity(intent)
-        } catch (_: Throwable) {
-            try { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) } catch (_: Throwable) {}
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (isMonitorActive) {
+            previewRotation = if (newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE) 0 else 90
+            buildMonitorView()
+            rawUnrotated?.let { renderCurrentPreviewInternal(it) }
         }
     }
 
     override fun onDestroy() {
-        stopBluetoothScan()
-        mainHandler.removeCallbacksAndMessages(null)
         job?.cancel()
+        renderJob?.cancel()
         transport?.closeNow()
         transport = null
         scope.cancel()
@@ -951,8 +835,6 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_LUT = 1001
-        private const val REQ_BT_PERM = 2001
-        private const val REQ_BT_ENABLE = 2002
         private const val REQ_STORAGE = 2003
     }
 }
