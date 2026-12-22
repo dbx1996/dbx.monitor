@@ -473,20 +473,29 @@ class SonyTransport(private val context: Context? = null) {
     }
 
     private suspend fun parseAndEmitExposure(data: ByteArray?, logOnce: Boolean) {
-        val info = parseExposure(data)
-        if (info.shutter == "--" && info.aperture == "--" && info.iso == "--") {
+        val parsed = parseExposure(data)
+        val merged = mergeExposure(lastExposure, parsed)
+        if (merged.shutter == "--" && merged.aperture == "--" && merged.iso == "--") {
             if (logOnce) log("曝光属性暂未解析到（可能属性码不同）")
             return
         }
-        if (info != lastExposure) {
-            lastExposure = info
+        if (merged != lastExposure) {
+            lastExposure = merged
             if (logOnce) {
-                log("初始曝光: ${info.shutter} ${info.aperture} ${info.iso}")
+                log("初始曝光: ${merged.shutter} ${merged.aperture} ${merged.iso}")
             }
             withContext(Dispatchers.Main) {
-                onExposureChanged?.invoke(info)
+                onExposureChanged?.invoke(merged)
             }
         }
+    }
+
+    private fun mergeExposure(old: ExposureInfo?, new: ExposureInfo): ExposureInfo {
+        return ExposureInfo(
+            shutter = if (new.shutter != "--") new.shutter else old?.shutter ?: "--",
+            aperture = if (new.aperture != "--") new.aperture else old?.aperture ?: "--",
+            iso = if (new.iso != "--") new.iso else old?.iso ?: "--"
+        )
     }
 
     private fun parseExposure(data: ByteArray?): ExposureInfo {
@@ -498,76 +507,130 @@ class SonyTransport(private val context: Context? = null) {
         try {
             val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
             val count = bb.getInt()
-            if (count <= 0 || count > 500) return ExposureInfo(shutter, aperture, iso)
+            if (count <= 0 || count > 1000) return ExposureInfo(shutter, aperture, iso)
 
             var parsed = 0
+            var skipped = 0
             while (parsed < count && bb.remaining() >= 4) {
                 val code = bb.getShort().toInt() and 0xFFFF
                 val size = bb.getShort().toInt() and 0xFFFF
-                if (size < 0 || size > bb.remaining()) break
+                if (size < 0 || size > bb.remaining()) {
+                    skipped++
+                    break
+                }
                 val valBytes = ByteArray(size)
                 bb.get(valBytes)
                 parsed++
 
+                val typed = readPtpTypedValue(valBytes)
                 when (code) {
                     0x5007 -> {
-                        val v = pickInt(valBytes, 10, 2200)
-                        if (v != null) aperture = formatAperture(v)
+                        val v = typed?.toInt() ?: pickUnsignedInt(valBytes)
+                        if (v != null && v in 1..65535) aperture = formatAperture(v)
                     }
                     0x500D -> {
-                        val v = pickInt(valBytes, 1, 10_000_000)
-                        if (v != null) shutter = formatShutter(v.toLong())
+                        val v = typed ?: pickUnsignedLong(valBytes)
+                        if (v != null && v > 0) shutter = formatShutter(v)
                     }
                     0x500F -> {
-                        val v = pickInt(valBytes, 32, 204800)
-                        if (v != null) iso = "ISO $v"
+                        val v = typed?.toInt() ?: pickUnsignedInt(valBytes)
+                        if (v != null && v in 32..204800) iso = formatIso(v)
+                    }
+                    0xD20D -> {
+                        val v = typed ?: pickUnsignedLong(valBytes)
+                        if (v != null && v > 0) shutter = formatSonyShutter(v)
+                    }
+                    0xD229 -> {
+                        val v = typed ?: pickUnsignedLong(valBytes)
+                        if (v != null && v > 0) shutter = formatSonyShutter(v)
+                    }
+                    0xD21E, 0xD226 -> {
+                        val v = typed ?: pickUnsignedLong(valBytes)
+                        if (v != null) iso = formatSonyIso(v)
                     }
                     0xD20A -> {
-                        val v = pickInt(valBytes, 1, 10_000_000)
-                        if (shutter == "--" && v != null) shutter = formatShutter(v.toLong())
+                        val v = typed ?: pickUnsignedLong(valBytes)
+                        if (shutter == "--" && v != null && v > 0) shutter = formatShutter(v)
                     }
                     0xD21B -> {
-                        val v = pickInt(valBytes, 32, 204800)
-                        if (iso == "--" && v != null) iso = "ISO $v"
+                        val v = typed?.toInt() ?: pickUnsignedInt(valBytes)
+                        if (iso == "--" && v != null && v in 32..204800) iso = formatIso(v)
                     }
                 }
             }
-        } catch (_: Throwable) {}
+            if (parsed == 0 && skipped == 0) {
+                log("曝光属性包无法解析：size=${data.size}, head=${hexHead(data, 32)}")
+            }
+        } catch (e: Throwable) {
+            log("曝光属性解析异常: ${e.javaClass.simpleName}: ${e.message}")
+        }
 
         return ExposureInfo(shutter, aperture, iso)
     }
 
-    private fun pickInt(bytes: ByteArray, min: Int, max: Int): Int? {
+    private fun readPtpTypedValue(bytes: ByteArray): Long? {
+        if (bytes.size < 2) return null
+        val type = (bytes[0].toInt() and 0xFF) or ((bytes[1].toInt() and 0xFF) shl 8)
+        val payload = bytes.copyOfRange(2, bytes.size)
+        return when (type) {
+            0x0001, 0x0002 -> readUnsignedLE(payload, 1)
+            0x0003, 0x0004 -> readUnsignedLE(payload, 2)
+            0x0005, 0x0006 -> readUnsignedLE(payload, 4)
+            0x0007, 0x0008 -> readUnsignedLE(payload, 8)
+            else -> null
+        }
+    }
+
+    private fun readUnsignedLE(bytes: ByteArray, width: Int): Long? {
+        if (bytes.size < width) return null
+        var value = 0L
+        for (i in 0 until width) {
+            value = value or ((bytes[i].toLong() and 0xFF) shl (8 * i))
+        }
+        return value
+    }
+
+    private fun pickUnsignedInt(bytes: ByteArray): Int? {
+        return pickUnsignedLong(bytes)?.takeIf { it in 0..0xFFFFFFFFL }?.toInt()
+    }
+
+    private fun pickUnsignedLong(bytes: ByteArray): Long? {
         if (bytes.isEmpty()) return null
-        val candidates = ArrayList<Int>()
+        val candidates = ArrayList<Long>()
         if (bytes.size >= 4) {
-            val u32 = (bytes[0].toInt() and 0xFF) or
-                ((bytes[1].toInt() and 0xFF) shl 8) or
-                ((bytes[2].toInt() and 0xFF) shl 16) or
-                ((bytes[3].toInt() and 0xFF) shl 24)
-            candidates.add(u32)
+            candidates.add(
+                (bytes[0].toLong() and 0xFF) or
+                    ((bytes[1].toLong() and 0xFF) shl 8) or
+                    ((bytes[2].toLong() and 0xFF) shl 16) or
+                    ((bytes[3].toLong() and 0xFF) shl 24)
+            )
         }
         if (bytes.size >= 2) {
-            val u16_0 = (bytes[0].toInt() and 0xFF) or ((bytes[1].toInt() and 0xFF) shl 8)
-            candidates.add(u16_0)
+            candidates.add((bytes[0].toLong() and 0xFF) or ((bytes[1].toLong() and 0xFF) shl 8))
         }
-        if (bytes.size >= 4) {
-            val u16_2 = (bytes[2].toInt() and 0xFF) or ((bytes[3].toInt() and 0xFF) shl 8)
-            candidates.add(u16_2)
+        if (bytes.size >= 8) {
+            candidates.add(ByteBuffer.wrap(bytes, 0, minOf(8, bytes.size)).order(ByteOrder.LITTLE_ENDIAN).long)
         }
-        for (c in candidates) {
-            if (c in min..max) return c
+        return candidates.firstOrNull { it >= 0 }
+    }
+
+    private fun formatIso(v: Int): String = "ISO $v"
+
+    private fun formatSonyIso(v: Long): String {
+        return when {
+            v == 0x00FFFFFFL || v == 0x01000000L -> "ISO Auto"
+            v in 32..204800 -> "ISO $v"
+            else -> "ISO --"
         }
-        return null
     }
 
     private fun formatAperture(v: Int): String {
-        return if (v >= 100) {
-            val f = v / 100.0
-            if (f == f.toInt().toDouble()) "f/${f.toInt()}" else String.format(Locale.US, "f/%.1f", f)
+        // 索尼 F-Number 常见为实际值 ×100，例如 350 = f/3.5；兼容少量 ×10 数据。
+        val f = if (v in 1..100) v / 10.0 else v / 100.0
+        return if (f == f.toInt().toDouble()) {
+            "f/${f.toInt()}"
         } else {
-            val f = v / 10.0
-            if (f == f.toInt().toDouble()) "f/${f.toInt()}" else String.format(Locale.US, "f/%.1f", f)
+            String.format(Locale.US, "f/%.1f", f)
         }
     }
 
@@ -579,6 +642,28 @@ class SonyTransport(private val context: Context? = null) {
         } else {
             val denom = (10000.0 / v).roundToInt().coerceAtLeast(1)
             "1/$denom"
+        }
+    }
+
+    private fun formatSonyShutter(v: Long): String {
+        if (v <= 0) return "--"
+
+        // 索尼 PTP 快门枚举/线性值：约 655360 = 1 秒。
+        // 65566 对应约 1/30 秒；大值如 19660810 对应约 30 秒。
+        val seconds = v.toDouble() / 655360.0
+        return when {
+            seconds >= 1.0 -> {
+                if (seconds == seconds.toLong().toDouble()) {
+                    "${seconds.toLong()}\""
+                } else {
+                    String.format(Locale.US, "%.1f\"", seconds)
+                }
+            }
+            seconds >= 0.001 -> {
+                val denom = (1.0 / seconds).roundToInt().coerceAtLeast(1)
+                "1/$denom"
+            }
+            else -> String.format(Locale.US, "%.1fms", seconds * 1000.0)
         }
     }
 
