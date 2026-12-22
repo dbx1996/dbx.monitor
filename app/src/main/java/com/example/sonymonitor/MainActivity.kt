@@ -62,8 +62,7 @@ class MainActivity : Activity() {
     private var transport: SonyTransport? = null
     private var job: Job? = null
     private var renderJob: Job? = null
-
-    private var previewImage: ImageView? = null
+private var previewImage: ImageView? = null
     private var histogramView: HistogramView? = null
     private var logTextConnect: TextView? = null
     private var logScrollConnect: ScrollView? = null
@@ -97,7 +96,7 @@ class MainActivity : Activity() {
 
     private val lutCache = ConcurrentHashMap<String, CubeLut>()
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    private val photoImportMutex = Mutex()
+private val photoImportMutex = Mutex()
 
     private val prefs by lazy { getSharedPreferences("sony_monitor_ui", Context.MODE_PRIVATE) }
     private val lutDir: File by lazy { File(filesDir, "luts").apply { mkdirs() } }
@@ -124,7 +123,7 @@ class MainActivity : Activity() {
         try {
             if (logFile.exists()) {
                 val text = logFile.readText()
-                synchronized(logLock) {
+synchronized(logLock) {
                     logBuilder.setLength(0)
                     logBuilder.append(text.takeLast(20000))
                 }
@@ -153,24 +152,35 @@ class MainActivity : Activity() {
     private fun setImportStatus(text: String, importing: Boolean) {
         runOnUiThread {
             importStatusText?.text = text
-            importProgress?.visibility = if (importing) View.VISIBLE else View.GONE
+importProgress?.visibility = if (importing) View.VISIBLE else View.GONE
         }
     }
 
     private fun formatExposure(info: ExposureInfo): String {
-        return "${info.shutter}  ${info.aperture}\n${info.iso}"
+        val shutter = info.shutter.ifBlank { "--" }
+        val aperture = info.aperture.ifBlank { "--" }
+        val iso = info.iso.ifBlank { "--" }
+        return "$shutter  $aperture\n$iso"
     }
 
     private fun updateExposureUI(info: ExposureInfo) {
-        latestExposure = info
+        latestExposure = mergeExposure(latestExposure, info)
         runOnUiThread {
-            exposureText?.text = formatExposure(info)
+            exposureText?.text = formatExposure(latestExposure)
         }
+    }
+
+    private fun mergeExposure(old: ExposureInfo, new: ExposureInfo): ExposureInfo {
+        return ExposureInfo(
+            shutter = if (new.shutter != "--") new.shutter else old.shutter,
+            aperture = if (new.aperture != "--") new.aperture else old.aperture,
+            iso = if (new.iso != "--") new.iso else old.iso
+        )
     }
 
     private fun copyLogToClipboard() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val text = synchronized(logLock) { logBuilder.toString() }
+val text = synchronized(logLock) { logBuilder.toString() }
         cm.setPrimaryClip(ClipData.newPlainText("DBXMonitorLog", text))
         Toast.makeText(this, "日志已复制", Toast.LENGTH_SHORT).show()
     }
@@ -198,7 +208,7 @@ class MainActivity : Activity() {
         val old = transport
         transport = null
         if (old != null) {
-            scope.launch { old.disconnect() }
+scope.launch { old.disconnect() }
         }
 
         previewImage = null
@@ -235,8 +245,7 @@ class MainActivity : Activity() {
             setText(lastPort.toString())
         }
         ll.addView(etPort)
-
-        ll.addView(TextView(this).apply {
+ll.addView(TextView(this).apply {
             text = "自动导入JPG原图：相机插SD卡；网络→电脑遥控功能→静像保存目的地 设为“存储卡”或“电脑+存储卡”；拍摄格式含JPG/RAW+JPG。进入监看后，右侧会显示快门/光圈/ISO。"
             textSize = 12f
             setPadding(0, dp(10), 0, dp(10))
@@ -266,8 +275,7 @@ class MainActivity : Activity() {
                 val host = etIp.text.toString().trim()
                 val port = etPort.text.toString().trim().toIntOrNull() ?: 15740
                 prefs.edit().putString("last_ip", host).putInt("last_port", port).apply()
-
-                if (Build.VERSION.SDK_INT <= 28 &&
+if (Build.VERSION.SDK_INT <= 28 &&
                     checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
                 ) {
                     requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_STORAGE)
@@ -293,7 +301,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.rgb(20, 20, 20))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(220)
+dp(220)
             )
         }
         val logText = TextView(this).apply {
@@ -326,9 +334,9 @@ class MainActivity : Activity() {
 
     private fun startDiagnose(host: String, port: Int) {
         job?.cancel()
-        renderJob?.cancel()
+renderJob?.cancel()
         rawUnrotated = null
-        latestExposure = ExposureInfo()
+        // 保留上一次有效曝光，连接过程中不要立刻清空显示。
 
         showMonitorScreen()
         setImportStatus("正在连接...", true)
@@ -352,7 +360,7 @@ class MainActivity : Activity() {
                     appendLog("连接失败")
                     Toast.makeText(this@MainActivity, "连接失败", Toast.LENGTH_SHORT).show()
                     showConnectScreen()
-                }
+}
                 return@launch
             }
 
@@ -383,7 +391,7 @@ class MainActivity : Activity() {
             this.text = text
             textSize = 11f
             setTextColor(Color.WHITE)
-            setPadding(dp(4), 0, dp(4), 0)
+setPadding(dp(4), 0, dp(4), 0)
             minimumWidth = 0
             minimumHeight = 0
             setBackgroundColor(Color.rgb(65, 65, 65))
@@ -411,7 +419,7 @@ class MainActivity : Activity() {
 
         val iv = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setBackgroundColor(Color.BLACK)
+setBackgroundColor(Color.BLACK)
             setOnClickListener {
                 if (isLandscape()) {
                     requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -437,7 +445,7 @@ class MainActivity : Activity() {
             }
         }
         val lutScroll = ScrollView(this)
-        val lutList = LinearLayout(this).apply {
+val lutList = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         lutScroll.addView(lutList)
@@ -461,7 +469,7 @@ class MainActivity : Activity() {
         }
 
         val progress = ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
-            visibility = View.GONE
+visibility = View.GONE
         }
         rightPanel.addView(progress, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -490,7 +498,7 @@ class MainActivity : Activity() {
             setPadding(dp(2), dp(2), dp(2), dp(2))
         }
         rightPanel.addView(expView, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
+ViewGroup.LayoutParams.MATCH_PARENT,
             dp(30)
         ).apply { bottomMargin = dp(2) })
 
@@ -518,7 +526,7 @@ class MainActivity : Activity() {
             val bottomRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
+ViewGroup.LayoutParams.MATCH_PARENT,
                     bottomHeight
                 )
             }
@@ -552,7 +560,7 @@ class MainActivity : Activity() {
         for (f in listLutFiles()) names.add(f.nameWithoutExtension)
 
         for (name in names) {
-            val selected = name == currentLutName
+val selected = name == currentLutName
             val item = TextView(this).apply {
                 text = name
                 textSize = 11f
@@ -578,7 +586,7 @@ class MainActivity : Activity() {
             currentLutName = "原图"
             currentLut = null
             refreshMonitorLutList()
-            return
+return
         }
         val f = File(lutDir, "$saved.cube")
         if (!f.exists()) {
@@ -610,7 +618,7 @@ class MainActivity : Activity() {
         if (name == "原图") {
             currentLut = null
             rawUnrotated?.let { renderCurrentPreviewInternal(it) }
-            return
+return
         }
 
         scope.launch {
@@ -640,7 +648,7 @@ class MainActivity : Activity() {
                 work
             }
             if (!isActive) return@launch
-            previewImage?.setImageBitmap(result)
+previewImage?.setImageBitmap(result)
             histogramView?.updateBitmap(result)
         }
     }
@@ -669,7 +677,7 @@ class MainActivity : Activity() {
         appendLog("开始静默导入照片：${jpegBytes.size}B")
 
         scope.launch(Dispatchers.Default) {
-            photoImportMutex.withLock {
+photoImportMutex.withLock {
                 try {
                     val lut = currentLut
                     if (lut == null) {
@@ -694,7 +702,7 @@ class MainActivity : Activity() {
                     if (bmp == null) {
                         bmp = try {
                             decodeWithOrientation(jpegBytes, 6000)
-                        } catch (_: Throwable) {
+} catch (_: Throwable) {
                             null
                         }
                     }
@@ -716,7 +724,7 @@ class MainActivity : Activity() {
                         }
                     } else {
                         appendLog("自动导入失败：图片解码失败")
-                        setImportStatus("导入失败: 解码失败", false)
+setImportStatus("导入失败: 解码失败", false)
                     }
                 } catch (e: Throwable) {
                     appendLog("自动导入异常：${e.javaClass.simpleName}: ${e.message}")
@@ -737,7 +745,7 @@ class MainActivity : Activity() {
                     put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
                 val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                if (uri != null) {
+if (uri != null) {
                     contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
                     val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
                     contentResolver.update(uri, done, null, null)
@@ -762,7 +770,7 @@ class MainActivity : Activity() {
     private fun saveBitmapToGallery(bmp: Bitmap, name: String): Boolean {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
+val values = ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, name)
                     put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
                     put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/DBXMonitor")
@@ -780,7 +788,7 @@ class MainActivity : Activity() {
             } else {
                 val dir = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                    "DBXMonitor"
+"DBXMonitor"
                 ).apply { mkdirs() }
                 val f = File(dir, name)
                 f.outputStream().use { out ->
@@ -806,7 +814,7 @@ class MainActivity : Activity() {
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inMutable = true
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
         if (bmp.width <= maxWidth) return bmp
@@ -830,7 +838,7 @@ class MainActivity : Activity() {
             inSampleSize = sample
             inMutable = true
             inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
+}
         var bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
 
         var orientation = ExifInterface.ORIENTATION_NORMAL
@@ -852,7 +860,7 @@ class MainActivity : Activity() {
             ExifInterface.ORIENTATION_TRANSPOSE -> {
                 matrix.postRotate(90f)
                 matrix.postScale(-1f, 1f)
-            }
+}
             ExifInterface.ORIENTATION_TRANSVERSE -> {
                 matrix.postRotate(270f)
                 matrix.postScale(-1f, 1f)
@@ -875,47 +883,107 @@ class MainActivity : Activity() {
         return bmp
     }
 
-    private fun applyLutInPlace(bmp: Bitmap, lut: CubeLut) {
+    private fun applyLutInPlace(bmp: Bitmap, lut: CubeLut, strength: Float = 1f) {
         val w = bmp.width
         val h = bmp.height
         val row = IntArray(w)
         val size = lut.size
         val data = lut.data
-
-        for (y in 0 until h) {
+        val domainMin = lut.domainMin
+        val domainMax = lut.domainMax
+        val mix = strength.coerceIn(0f, 1f)
+for (y in 0 until h) {
             bmp.getPixels(row, 0, w, 0, y, w, 1)
             for (x in 0 until w) {
                 val c = row[x]
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
+                val r = ((c shr 16) and 0xFF) / 255f
+                val g = ((c shr 8) and 0xFF) / 255f
+                val b = (c and 0xFF) / 255f
 
-                val ri = (r * (size - 1) / 255f).toInt().coerceIn(0, size - 1)
-                val gi = (g * (size - 1) / 255f).toInt().coerceIn(0, size - 1)
-                val bi = (b * (size - 1) / 255f).toInt().coerceIn(0, size - 1)
+                val lr = ((r - domainMin) / (domainMax - domainMin) * (size - 1))
+                    .coerceIn(0f, size - 1f)
+                val lg = ((g - domainMin) / (domainMax - domainMin) * (size - 1))
+                    .coerceIn(0f, size - 1f)
+                val lb = ((b - domainMin) / (domainMax - domainMin) * (size - 1))
+                    .coerceIn(0f, size - 1f)
 
-                val idx = ((ri * size + gi) * size + bi) * 3
-                val nr = (data[idx] * 255f).toInt().coerceIn(0, 255)
-                val ng = (data[idx + 1] * 255f).toInt().coerceIn(0, 255)
-                val nb = (data[idx + 2] * 255f).toInt().coerceIn(0, 255)
+                val nr = sampleCubeChannel(data, size, lr, lg, lb, 0)
+                val ng = sampleCubeChannel(data, size, lr, lg, lb, 1)
+                val nb = sampleCubeChannel(data, size, lr, lg, lb, 2)
 
-                row[x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                val outR = (r * 255f * (1f - mix) + nr * 255f * mix).toInt().coerceIn(0, 255)
+                val outG = (g * 255f * (1f - mix) + ng * 255f * mix).toInt().coerceIn(0, 255)
+val outB = (b * 255f * (1f - mix) + nb * 255f * mix).toInt().coerceIn(0, 255)
+
+                row[x] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
             }
             bmp.setPixels(row, 0, w, 0, y, w, 1)
         }
     }
 
+    private fun sampleCubeChannel(
+        data: FloatArray,
+        size: Int,
+        rf: Float,
+        gf: Float,
+        bf: Float,
+        channel: Int
+    ): Float {
+        val r0 = kotlin.math.floor(rf).toInt().coerceIn(0, size - 1)
+        val g0 = kotlin.math.floor(gf).toInt().coerceIn(0, size - 1)
+        val b0 = kotlin.math.floor(bf).toInt().coerceIn(0, size - 1)
+        val r1 = (r0 + 1).coerceAtMost(size - 1)
+        val g1 = (g0 + 1).coerceAtMost(size - 1)
+        val b1 = (b0 + 1).coerceAtMost(size - 1)
+        val tr = rf - r0
+        val tg = gf - g0
+        val tb = bf - b0
+
+        fun at(r: Int, g: Int, b: Int): Float {
+            // .cube 标准顺序：Red 变化最快，其次 Green，Blue 最外层。
+            val idx = (r + g * size + b * size * size) * 3 + channel
+return data[idx]
+        }
+
+        val c000 = at(r0, g0, b0)
+        val c100 = at(r1, g0, b0)
+        val c010 = at(r0, g1, b0)
+        val c110 = at(r1, g1, b0)
+        val c001 = at(r0, g0, b1)
+        val c101 = at(r1, g0, b1)
+        val c011 = at(r0, g1, b1)
+        val c111 = at(r1, g1, b1)
+
+        val x00 = c000 * (1f - tr) + c100 * tr
+        val x10 = c010 * (1f - tr) + c110 * tr
+        val x01 = c001 * (1f - tr) + c101 * tr
+        val x11 = c011 * (1f - tr) + c111 * tr
+        val y0 = x00 * (1f - tg) + x10 * tg
+        val y1 = x01 * (1f - tg) + x11 * tg
+        return y0 * (1f - tb) + y1 * tb
+    }
+
     private fun parseCubeLut(text: String): CubeLut? {
         var size = -1
+        var domainMin = 0f
+        var domainMax = 1f
         val values = ArrayList<Float>()
-        for (line in text.lineSequence()) {
-            val l = line.trim()
+        for (rawLine in text.lineSequence()) {
+            val l = rawLine.trim()
             if (l.isEmpty() || l.startsWith("#")) continue
             if (l.startsWith("LUT_3D_SIZE")) {
                 size = l.split("\\s+".toRegex()).getOrNull(1)?.toIntOrNull() ?: -1
+continue
+            }
+            if (l.startsWith("DOMAIN_MIN")) {
+                domainMin = l.split("\\s+".toRegex()).getOrNull(1)?.toFloatOrNull() ?: 0f
                 continue
             }
-            if (l.startsWith("TITLE") || l.startsWith("DOMAIN_")) continue
+            if (l.startsWith("DOMAIN_MAX")) {
+                domainMax = l.split("\\s+".toRegex()).getOrNull(1)?.toFloatOrNull() ?: 1f
+                continue
+            }
+            if (l.startsWith("TITLE") || l.startsWith("LUT_1D_SIZE")) continue
             val parts = l.split("\\s+".toRegex())
             if (parts.size >= 3) {
                 val r = parts[0].toFloatOrNull()
@@ -929,10 +997,14 @@ class MainActivity : Activity() {
             }
         }
         if (size <= 1) return null
+        if (domainMax <= domainMin) {
+            domainMin = 0f
+domainMax = 1f
+        }
         if (values.size < size * size * size * 3) return null
         val data = FloatArray(size * size * size * 3)
         for (i in data.indices) data[i] = values[i]
-        return CubeLut(size, data)
+        return CubeLut(size, data, domainMin, domainMax)
     }
 
     private fun pickLut() {
@@ -952,7 +1024,7 @@ class MainActivity : Activity() {
                 val text = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
                 if (text == null) {
                     Toast.makeText(this, "读取 LUT 失败：空文件", Toast.LENGTH_LONG).show()
-                    return
+return
                 }
                 val parsed = parseCubeLut(text)
                 if (parsed == null) {
@@ -977,7 +1049,7 @@ class MainActivity : Activity() {
                 }
 
                 File(lutDir, "$candidate.cube").writeText(text)
-                lutCache[candidate] = parsed
+lutCache[candidate] = parsed
                 refreshLutInfo()
                 refreshMonitorLutList()
                 Toast.makeText(this, "LUT 已保存：$candidate", Toast.LENGTH_SHORT).show()
@@ -1005,7 +1077,12 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    data class CubeLut(val size: Int, val data: FloatArray)
+    data class CubeLut(
+    val size: Int,
+    val data: FloatArray,
+    val domainMin: Float = 0f,
+val domainMax: Float = 1f
+)
 
     companion object {
         private const val REQ_LUT = 1001
@@ -1041,7 +1118,7 @@ class HistogramView(context: Context) : View(context) {
                 bmp.getPixels(row, 0, w, 0, y, w, 1)
                 var x = 0
                 while (x < w) {
-                    val c = row[x]
+val c = row[x]
                     val r = (c shr 16) and 0xFF
                     val g = (c shr 8) and 0xFF
                     val b = c and 0xFF
